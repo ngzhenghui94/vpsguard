@@ -330,10 +330,9 @@ def run_scan(output_dir):
         code = _execute(args, directory_fd, root, _SCAN_TIMEOUT, subprocess.DEVNULL)
         report["provenance"]["engine"]["exit_code"] = code
         phase = "OVAL results parsing"
-        for name in ("results.xml", "report.html"):
-            info = (root / name).lstat()
-            if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
-                raise _ScanError("OpenSCAP did not produce regular, nonempty XML and HTML results.")
+        info = (root / "results.xml").lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise _ScanError("OpenSCAP did not produce regular, nonempty XML results.")
         parsed = parse_results(root / "results.xml", root / "feed.xml",
                                finding_classes=tuple(profile["finding_classes"]), host_platform=profile["platform"])
         report.update({key: parsed[key] for key in ("status", "counts", "findings")})
@@ -342,6 +341,10 @@ def run_scan(output_dir):
         if code != 0:
             report["status"] = "incomplete"
             report["limitations"].append(f"OpenSCAP OVAL evaluation failed (exit {code}).")
+        phase = "OpenSCAP HTML report validation"
+        info = (root / "report.html").lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            raise _ScanError("OpenSCAP did not produce a regular, nonempty HTML report.")
     except _ScanError as error:
         report["status"] = "incomplete"
         # Only locally authored messages cross this boundary; never raw XML or engine diagnostics.
@@ -349,6 +352,9 @@ def run_scan(output_dir):
     except subprocess.TimeoutExpired:
         report["status"] = "incomplete"
         report["limitations"].append(f"Scan timed out during {phase}; engine diagnostics withheld.")
+    except MemoryError:
+        report["status"] = "incomplete"
+        report["limitations"].append(f"Scan ran out of memory during {phase}; evaluation is incomplete.")
     except (OSError, EOFError, ValueError, urllib.error.URLError, http.client.HTTPException) as error:
         report["status"] = "incomplete"
         reason = "system/network diagnostics withheld"

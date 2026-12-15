@@ -62,6 +62,7 @@ class AuditTests(unittest.TestCase):
     def test_ssh_retains_multiple_listeners_but_not_command_secrets(self):
         text = ("port 22\nlistenaddress [::]:22\nlistenaddress 0.0.0.0:22\n"
                 "permitrootlogin prohibit-password\npasswordauthentication no\n"
+                "kbdinteractiveauthentication no\npermitemptypasswords no\n"
                 "pubkeyauthentication yes\nauthorizedkeyscommand /bin/foo secret-token\n")
         with patch.object(audit, "_run", return_value=(text, None)):
             result = audit._ssh()
@@ -75,6 +76,7 @@ class AuditTests(unittest.TestCase):
     def test_listeners_parse_ipv6_udp_and_wildcards(self):
         text = ("tcp LISTEN 0 128 [::]:22 [::]:*\n"
                 "udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*\n"
+                "tcp LISTEN 0 128 [fe80::1]%eth0:22 [::]:*\n"
                 "tcp LISTEN 0 128 *:443 *:*\n")
         with patch.object(audit, "_run", return_value=(text, None)):
             result = audit._listeners()
@@ -82,6 +84,7 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(result["data"]["listeners"], [
             {"protocol": "tcp", "address": "::", "port": 22},
             {"protocol": "udp", "address": "127.0.0.53%lo", "port": 53},
+            {"protocol": "tcp", "address": "fe80::1%eth0", "port": 22},
             {"protocol": "tcp", "address": "*", "port": 443},
         ])
         with patch.object(audit, "_run", return_value=(text + "truncated\n", None)):
@@ -162,6 +165,15 @@ class AuditTests(unittest.TestCase):
         with patch.object(audit, "_run", return_value=("not json\n", None)):
             self.assertEqual(audit._docker()["status"], "unknown")
 
+    def test_docker_distinguishes_exposed_ports_from_unrecognized_strings(self):
+        with patch.object(audit, "_run", return_value=('"80/tcp, 8080-8082/udp, 9000/sctp"\n', None)):
+            self.assertEqual(audit._docker()["status"], "ok")
+        for ports in ("unavailable", "65536/tcp", "80/tcp, 90-89/udp", "0/tcp", "80/unknown"):
+            with self.subTest(ports=ports), patch.object(audit, "_run", return_value=(json.dumps(ports), None)):
+                result = audit._docker()
+            self.assertEqual(result["status"], "unknown")
+            self.assertEqual(result["data"]["published_ports"], [])
+
     def test_malformed_docker_json_preserves_valid_observations(self):
         published = "*:8080->80/tcp"
         for malformed in ("9" * 5000, "[" * 10000 + "]" * 10000, '{"Ports": "unexpected"}'):
@@ -186,7 +198,7 @@ class AuditTests(unittest.TestCase):
 
     def test_empty_command_output_does_not_establish_security_state(self):
         self.which.side_effect = lambda name, **kwargs: name if name == "ufw" else None
-        for collect in (audit._ssh, audit._firewall, audit._docker):
+        for collect in (audit._ssh, audit._listeners, audit._firewall, audit._docker):
             for text in ("", " \n"):
                 with self.subTest(collector=collect.__name__, text=text), \
                         patch.object(audit, "_run", return_value=(text, None)):
@@ -196,10 +208,21 @@ class AuditTests(unittest.TestCase):
         with patch.object(audit, "_run", return_value=('""\n', None)):
             self.assertEqual(audit._docker()["status"], "ok")
 
-    def test_empty_required_ssh_values_are_unknown(self):
-        text = "port 22\npermitrootlogin no\npasswordauthentication \npubkeyauthentication yes\n"
-        with patch.object(audit, "_run", return_value=(text, None)):
-            self.assertEqual(audit._ssh()["status"], "unknown")
+    def test_invalid_or_missing_ssh_evidence_keeps_only_known_settings(self):
+        settings = ("port 22\npermitrootlogin no\npasswordauthentication no\npubkeyauthentication yes\n"
+                    "kbdinteractiveauthentication no\npermitemptypasswords no\n")
+        for old, new in (("port 22", "port 0"), ("port 22", "port 65536"),
+                         ("port 22", "port 22\nport invalid"), ("permitrootlogin no", "permitrootlogin invalid"),
+                         ("passwordauthentication no", "passwordauthentication "),
+                         ("pubkeyauthentication yes", "pubkeyauthentication invalid"),
+                         ("kbdinteractiveauthentication no", ""), ("permitemptypasswords no", ""),
+                         ("permitrootlogin no", "permitrootlogin no\npermitrootlogin yes")):
+            with self.subTest(old=old, new=new), \
+                    patch.object(audit, "_run", return_value=(settings.replace(old, new), None)):
+                result = audit._ssh()
+            self.assertEqual(result["status"], "unknown")
+            self.assertNotIn("invalid", json.dumps(result["data"]))
+            self.assertTrue(result["data"]["settings"])
 
     def test_conflicting_firewall_status_is_unknown(self):
         self.which.side_effect = lambda name, **kwargs: name if name == "ufw" else None
@@ -221,6 +244,35 @@ class AuditTests(unittest.TestCase):
                 {"protocol": "tcp", "address": "*", "port": 22},
             ])
 
+    def test_invalid_listener_addresses_and_states_are_not_reported_as_listeners(self):
+        valid = "tcp LISTEN 0 128 [fe80::1%eth0]:22 [::]:*\n"
+        for row in ("tcp LISTEN 0 128 :443 *:*", "udp UNCONN 0 0 example.com:53 *:*",
+                    "tcp ESTAB 0 0 *:80 *:*"):
+            with self.subTest(row=row), patch.object(audit, "_run", return_value=(valid + row, None)):
+                result = audit._listeners()
+            self.assertEqual(result["status"], "unknown")
+            self.assertEqual(result["data"]["listeners"], [
+                {"protocol": "tcp", "address": "fe80::1%eth0", "port": 22},
+            ])
+
+    def test_split_privileged_groups_retain_members_and_flag_conflicting_ids(self):
+        passwd = ("root:x:0:0:Root:/root:/bin/bash\nalice:x:1000:1000::/:/bin/bash\n"
+                  "bob:x:1001:1001::/:/bin/bash\n")
+        for gid, status in ((27, "ok"), (28, "unknown")):
+            groups = f"sudo:x:27:alice\nsudo:x:{gid}:bob\n"
+            with self.subTest(gid=gid), patch.object(audit, "_run", side_effect=[(passwd, None), (groups, None)]):
+                result = audit._accounts()
+            self.assertEqual(result["status"], status)
+            self.assertEqual([a["name"] for a in result["data"]["accounts"] if "sudo" in a["groups"]],
+                             ["alice", "bob"])
+
+    def test_missing_uid_zero_or_ambiguous_account_names_are_unknown(self):
+        root = "root:x:0:0:Root:/root:/bin/bash\n"
+        for passwd in ("user:x:1000:1000::/:/bin/bash\n", root + ":x:0:0::/:/bin/bash\n", root + root):
+            with self.subTest(passwd=passwd), \
+                    patch.object(audit, "_run", side_effect=[(passwd, None), ("root:x:0:\n", None)]):
+                self.assertEqual(audit._accounts()["status"], "unknown")
+
     def test_malformed_account_ids_preserve_valid_observations(self):
         root = "root:x:0:0:Root:/root:/bin/bash\n"
         for value in ("²", "１２", "9" * 5000, "4294967296"):
@@ -238,10 +290,11 @@ class AuditTests(unittest.TestCase):
 
     def test_empty_groups_do_not_establish_privileged_memberships(self):
         entries = "root:x:0:0:Root:/root:/bin/bash\n"
-        with patch.object(audit, "_run", side_effect=[(entries, None), ("", None)]):
-            result = audit._accounts()
-        self.assertEqual(result["status"], "unknown")
-        self.assertEqual(result["data"]["accounts"][0]["name"], "root")
+        for groups in (("", None), (None, "Command timed out.")):
+            with self.subTest(groups=groups), patch.object(audit, "_run", side_effect=[(entries, None), groups]):
+                result = audit._accounts()
+            self.assertEqual(result["status"], "unknown")
+            self.assertEqual(result["data"]["accounts"][0]["name"], "root")
 
     def test_collector_os_and_parse_failures_are_scoped_without_diagnostics(self):
         for failure in (OSError("private-key"), ValueError("secret-token"),
@@ -276,7 +329,8 @@ class AuditTests(unittest.TestCase):
                     "permitemptypasswords", "permitrootlogin"):
             for complete in (True, False):
                 settings = {"permitrootlogin": "no", "passwordauthentication": "no",
-                            "pubkeyauthentication": "yes", key: "yes"}
+                            "pubkeyauthentication": "yes", "kbdinteractiveauthentication": "no",
+                            "permitemptypasswords": "no", key: "yes"}
                 if complete:
                     settings["port"] = "22"
                 text = "".join(f"{name} {value}\n" for name, value in settings.items())

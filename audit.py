@@ -1,5 +1,6 @@
 """Read-only Linux observations; successful collection is not a security pass."""
 
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -13,10 +14,16 @@ from profiles import select_profile
 
 _TIMEOUT = 15
 _ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"}
-_SSH_KEYS = {
-    "port", "listenaddress", "permitrootlogin", "passwordauthentication",
-    "kbdinteractiveauthentication", "pubkeyauthentication", "authenticationmethods",
-    "permitemptypasswords", "usepam", "allowusers", "allowgroups", "denyusers",
+_SSH_AUTH = {
+    "permitrootlogin": {"yes", "no", "prohibit-password", "without-password", "forced-commands-only"},
+    "passwordauthentication": {"yes", "no"},
+    "kbdinteractiveauthentication": {"yes", "no"},
+    "pubkeyauthentication": {"yes", "no"},
+    "permitemptypasswords": {"yes", "no"},
+}
+_SSH_KEYS = _SSH_AUTH.keys() | {
+    "port", "listenaddress", "authenticationmethods",
+    "usepam", "allowusers", "allowgroups", "denyusers",
     "denygroups", "maxauthtries", "x11forwarding", "allowtcpforwarding",
 }
 
@@ -71,14 +78,22 @@ def _ssh():
     if error:
         return _check("unknown", note=error)
     settings = {}
+    malformed = False
     for line in text.splitlines():
-        key, separator, value = line.partition(" ")
-        if separator and key in _SSH_KEYS and value.strip():
-            settings.setdefault(key, []).append(value.strip())
-    required = {"port", "permitrootlogin", "passwordauthentication", "pubkeyauthentication"}
-    status = "ok" if required <= settings.keys() else "unknown"
+        key, _, value = line.partition(" ")
+        if key not in _SSH_KEYS:
+            continue
+        value = value.strip()
+        if (not value or (key == "port" and not _unsigned(value, 65535))
+                or (key in _SSH_AUTH and value not in _SSH_AUTH[key])):
+            malformed = True
+            continue
+        settings.setdefault(key, []).append(value)
+    complete = "port" in settings and all(len(settings.get(key, ())) == 1 for key in _SSH_AUTH)
+    status = "ok" if complete and not malformed else "unknown"
+    note = "Incomplete or invalid SSH settings. " if status == "unknown" else ""
     return _check(status, {"settings": settings, "scope": "global defaults"},
-                  "sshd -T reads configuration on disk, not the running daemon. Match blocks "
+                  note + "sshd -T reads configuration on disk, not the running daemon. Match blocks "
                   "can change settings for individual connections; access is not verified.")
 
 
@@ -90,7 +105,7 @@ def _listeners():
     malformed = False
     for line in text.splitlines():
         fields = line.split()
-        if len(fields) < 6 or fields[0] not in {"tcp", "udp"}:
+        if len(fields) < 6 or (fields[0], fields[1]) not in {("tcp", "LISTEN"), ("udp", "UNCONN")}:
             malformed = True
             continue
         address, separator, value = fields[4].rpartition(":")
@@ -98,10 +113,26 @@ def _listeners():
         if not separator or not port:
             malformed = True
             continue
-        listeners.append({"protocol": fields[0], "address": address.strip("[]"),
-                          "port": port})
-    return _check("unknown" if malformed else "ok", {"listeners": listeners},
-                  "Local network namespace only; listeners do not prove Internet reachability.")
+        # ss can print the interface either inside or after IPv6 brackets.
+        if address.startswith("[") and address.endswith("]"):
+            address = address[1:-1]
+        host, marker, interface = address.partition("%")
+        if host.startswith("[") and host.endswith("]"):
+            host = host[1:-1]
+        if marker and (not interface or "%" in interface):
+            malformed = True
+            continue
+        if host != "*":
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                malformed = True
+                continue
+        listeners.append({"protocol": fields[0], "address": host + marker + interface, "port": port})
+    complete = bool(listeners) and not malformed
+    note = "" if complete else "Empty or unrecognized listener output. "
+    return _check("ok" if complete else "unknown", {"listeners": listeners},
+                  note + "Local network namespace only; listeners do not prove Internet reachability.")
 
 
 def _firewall():
@@ -288,41 +319,56 @@ def _accounts(family="debian"):
         return _check("unknown", note=error)
     groups, error = _run(["getent", "group"])
     if error:
-        return _check("unknown", note=error)
+        groups = ""
     privileged_groups = {}
     group_names = {"sudo", "admin", "wheel"} if family in {"rhel", "suse"} else {"sudo", "admin"}
     malformed = not groups.strip()
     for line in groups.splitlines():
         fields = line.split(":")
         gid = _unsigned(fields[2], 4294967295) if len(fields) == 4 else None
-        if gid is None:
+        if gid is None or not fields[0].strip():
             malformed = True
             continue
         if fields[0] in group_names:
-            privileged_groups[fields[0]] = (gid, set(filter(None, fields[3].split(","))))
+            # Split group records can list different members for the same name and GID.
+            gids, members = privileged_groups.setdefault(fields[0], (set(), set()))
+            gids.add(gid)
+            malformed |= len(gids) > 1
+            members.update(filter(None, fields[3].split(",")))
     accounts = []
     seen = set()
     for line in passwd.splitlines():
         fields = line.split(":")
         uid = _unsigned(fields[2], 4294967295) if len(fields) == 7 else None
         gid = _unsigned(fields[3], 4294967295) if len(fields) == 7 else None
-        if uid is None or gid is None:
+        if uid is None or gid is None or not fields[0].strip():
             malformed = True
             continue
         name = fields[0]
+        malformed |= name in seen
         seen.add(name)
-        memberships = [group for group, (group_id, members) in privileged_groups.items()
-                       if gid == group_id or name in members]
+        memberships = [group for group, (gids, members) in privileged_groups.items()
+                       if gid in gids or name in members]
         if uid == 0 or memberships:
             accounts.append({"name": name, "uid": uid, "groups": memberships})
     unresolved = sorted({member for _, members in privileged_groups.values()
                          for member in members if member not in seen})
-    return _check("unknown" if malformed or not seen or unresolved else "ok",
+    complete = not malformed and not unresolved and any(account["uid"] == 0 for account in accounts)
+    note = "" if complete else (error or "Incomplete or ambiguous account or group records.") + " "
+    return _check("ok" if complete else "unknown",
                   {"accounts": accounts, "unresolved_group_members": unresolved,
                    "privileged_groups_checked": sorted(group_names)},
-                  "UID 0 and " + "/".join(sorted(group_names)) + " groups only; group membership "
+                  note + "UID 0 and " + "/".join(sorted(group_names)) + " groups only; group membership "
                   "does not prove sudo authorization. Custom sudoers, polkit, capabilities and "
                   "non-enumerable directory users can grant additional privileges.")
+
+
+def _exposed_port(value):
+    ports, _, protocol = value.strip().partition("/")
+    first, dash, last = ports.partition("-")
+    start = _unsigned(first, 65535)
+    end = _unsigned(last, 65535) if dash else start
+    return protocol in {"tcp", "udp", "sctp"} and start and end and start <= end
 
 
 def _docker():
@@ -345,9 +391,12 @@ def _docker():
             malformed = True
         elif "->" in ports:
             published.append(ports)
+        elif ports and not all(_exposed_port(port) for port in ports.split(",")):
+            malformed = True
     status = "unknown" if malformed else ("warning" if published else "ok")
+    note = "Unrecognized Docker port output. " if malformed else ""
     return _check(status, {"published_ports": published},
-                  "Published Docker ports can bypass UFW. Only the local rootful Docker socket "
+                  note + "Published Docker ports can bypass UFW. Only the local rootful Docker socket "
                   "was queried; rootless daemons, host networking and other runtimes are not covered.")
 
 
@@ -384,7 +433,7 @@ def run_audit():
         if "yes" in settings.get(key, []):
             report["findings"].append({"check": "ssh", "severity": "warning",
                                        "message": f"Global SSH {key} is enabled."})
-    if settings.get("permitrootlogin") not in (None, ["no"]):
+    if any(value != "no" for value in settings.get("permitrootlogin", [])):
         report["findings"].append({"check": "ssh", "severity": "warning",
                                    "message": "Global SSH configuration permits some form of root login."})
     for account in checks["privileged_accounts"]["data"].get("accounts", []):

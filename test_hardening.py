@@ -44,22 +44,25 @@ class FirewallRuntimeTests(unittest.TestCase):
              '-A INPUT -j ufw-before-input\n'
              '-A ufw-before-input -j ufw-user-input\n'
              '-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\nCOMMIT\n')
+    rules6 = rules.replace('ufw-', 'ufw6-')
 
     def test_both_families_are_checked_and_counters_do_not_cause_drift(self):
         with patch.object(guard, 'run', side_effect=[
-                success('Status: active\n'), success(self.rules), success(self.rules)]) as command:
+                success('Status: active\n'), success(self.rules), success(self.rules6)]) as command:
             before = guard.firewall_state(['tcp:22'])
         self.assertEqual([call.args[0] for call in command.call_args_list],
                          ['ufw', 'iptables-save', 'ip6tables-save'])
         with patch.object(guard, 'run', side_effect=[
                 success('Status: active\n'), success(self.rules.replace('[0:0]', '[40:2000]')),
-                success(self.rules)]):
+                success(self.rules6)]):
             self.assertEqual(guard.firewall_state(['tcp:22']), before)
 
     def test_active_ufw_cannot_hide_missing_ipv6_rule_policy_or_hook(self):
-        invalid = [self.rules.replace(':INPUT DROP', ':INPUT ACCEPT'),
-                   self.rules.replace('-A ufw-before-input -j ufw-user-input\n', ''),
-                   self.rules.replace('-A ufw-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n', '')]
+        invalid = [self.rules, self.rules6.replace(':INPUT DROP', ':INPUT ACCEPT'),
+                   self.rules6.replace('-A ufw6-before-input -j ufw6-user-input\n', ''),
+                   self.rules6.replace('-A ufw6-user-input -p tcp -m tcp --dport 22 -j ACCEPT\n', ''),
+                   self.rules6.replace('COMMIT', '-A ufw6-user-input -j ACCEPT\nCOMMIT'),
+                   self.rules6.replace('COMMIT', ''), self.rules6.replace('[0:0]', '[broken]')]
         for rules in invalid:
             with self.subTest(rules=rules), patch.object(guard, 'run', side_effect=[
                     success('Status: active\n'), success(self.rules), success(rules)]), self.assertRaises(guard.Refusal):
@@ -89,7 +92,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_ufw_rules_survive_inventory(self):
         guard.firewall_inventory('*filter\n:INPUT DROP [0:0]\n:ufw-user-input - [0:0]\n'
-                                 '-A INPUT -j ufw-user-input\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\nCOMMIT\n')
+                                 '-A INPUT -j ufw-user-input\n-A ufw-user-input -p tcp --dport 22 -j ACCEPT\nCOMMIT\n', 'ufw-')
 
     def test_docker_and_unmanaged_filtering_refused(self):
         examples = ('*filter\n:DOCKER - [0:0]\nCOMMIT',
@@ -98,7 +101,7 @@ class PolicyTests(unittest.TestCase):
                     '*filter\n:KUBE-SERVICES - [0:0]\nCOMMIT')
         for text in examples:
             with self.subTest(text=text), self.assertRaises(guard.Refusal):
-                guard.firewall_inventory(text)
+                guard.firewall_inventory(text, 'ufw-')
 
     def test_hash_independent_of_dictionary_order(self):
         self.assertEqual(guard.digest({'a': 1, 'b': 2}), guard.digest({'b': 2, 'a': 1}))
@@ -183,6 +186,13 @@ class AccessProofTests(unittest.TestCase):
         with patch.dict(os.environ, {'SSH_CONNECTION': '127.0.0.1 54321 127.0.0.1 22'}), self.assertRaises(guard.Refusal):
             guard.prove_access(100)
 
+    def test_invalid_server_endpoint_cannot_prove_access_even_with_matching_journal(self):
+        self.command.return_value = success(self.event())
+        for endpoint in ('::ffff:127.0.0.1 22', ':: 22', '192.0.2.8 0', '192.0.2.8 65536'):
+            with self.subTest(endpoint=endpoint), patch.dict(
+                    os.environ, {'SSH_CONNECTION': '198.51.100.8 54321 ' + endpoint}), self.assertRaises(guard.Refusal):
+                guard.prove_access(100)
+
     def test_no_sshd_ancestry_is_refused_even_with_a_matching_log(self):
         self.command.return_value = success(self.event())
         with patch.object(guard.os, 'getppid', return_value=1), self.assertRaises(guard.Refusal):
@@ -197,7 +207,8 @@ class TransactionTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
-        self.plan = {'digest': 'approved', 'allow': ['tcp:22'], 'ssh_port': 22, 'files': {}, 'ufw_active': True}
+        self.plan = {'digest': 'approved', 'allow': ['tcp:22'], 'ssh_port': 22, 'files': {}, 'ufw_active': True,
+                     'firewall': {}, 'apt_inputs': {}, 'listeners': ['tcp:22']}
         self.state = {'version': 1, 'id': 'a' * 24, 'status': 'awaiting_access', 'created_at': 100,
                       'plan': self.plan, 'proof': {'verified_at': 190, 'uid': 1000},
                       'deadline': 500, 'changed_at': 180, 'applied_files': {}, 'applied_firewall': {}}
@@ -208,7 +219,8 @@ class TransactionTests(unittest.TestCase):
         self.stack.enter_context(patch.object(guard, 'save_state', side_effect=lambda state: self.saved.append(copy.deepcopy(state))))
         self.stack.enter_context(patch.object(guard.time, 'time', return_value=200))
         self.stack.enter_context(patch.object(guard, 'snapshot', return_value={}))
-        self.commands = self.stack.enter_context(patch.object(guard, 'run', return_value=success('Status: active\n')))
+        self.commands = self.stack.enter_context(patch.object(guard, 'run', return_value=success('tcp LISTEN 0 128 *:22 *:*')))
+        self.live = self.stack.enter_context(patch.object(guard, 'firewall_snapshot', return_value={}))
         self.arm = self.stack.enter_context(patch.object(guard, 'arm_rollback'))
         self.change = self.stack.enter_context(patch.object(guard, 'change_configuration'))
         self.restore = self.stack.enter_context(patch.object(guard, 'restore_configuration'))
@@ -335,6 +347,32 @@ class TransactionTests(unittest.TestCase):
                 guard.apply_plan(['tcp:22'], 'approved', 5)
             self.change.assert_not_called()
             self.restore.assert_not_called()
+
+    def test_runtime_drift_aborts_without_overwriting_external_changes(self):
+        for key, changed in (('firewall', {'ip6tables-save': ['changed']}),
+                             ('apt_inputs', {'changed': True}), ('listeners', ['tcp:22', 'tcp:443'])):
+            self.state['status'] = 'awaiting_access'
+            with self.subTest(key=key), patch.dict(self.plan, {key: changed}), self.assertRaisesRegex(
+                    guard.Refusal, 'changed while arming'):
+                guard.apply_plan(['tcp:22'], 'approved', 5)
+            self.assertEqual(self.state['status'], 'rolled_back')
+            self.change.assert_not_called()
+            self.restore.assert_not_called()
+
+    def test_proof_expires_while_arming(self):
+        self.state['proof']['verified_at'] = -399
+        self.arm.side_effect = lambda state: setattr(guard.time.time, 'return_value', 202)
+        with self.assertRaisesRegex(guard.Refusal, 'proof expired'):
+            guard.apply_plan(['tcp:22'], 'approved', 5)
+        self.change.assert_not_called()
+        self.restore.assert_not_called()
+
+    def test_deadline_during_final_checks_restores_instead_of_reporting_applied(self):
+        self.firewall.side_effect = lambda allow: setattr(guard.time.time, 'return_value', 500)
+        with self.assertRaisesRegex(guard.Refusal, 'deadline elapsed'):
+            guard.apply_plan(['tcp:22'], 'approved', 5)
+        self.restore.assert_called_once()
+        self.assertEqual(self.saved[-1]['status'], 'rolled_back')
 
     def test_interrupt_during_apply_immediately_restores(self):
         self.change.side_effect = KeyboardInterrupt()
@@ -475,6 +513,32 @@ class StorageTests(unittest.TestCase):
         runner = guard.transaction_path(self.state['id']) / 'runner.py'
         self.assertEqual(runner.read_bytes(), Path(guard.__file__).read_bytes())
         self.assertEqual(stat.S_IMODE(runner.stat().st_mode), 0o600)
+
+    def test_altered_recovery_runner_blocks_timer_installation(self):
+        (guard.transaction_path(self.state['id']) / 'runner.py').write_bytes(b'')
+        with self.assertRaisesRegex(guard.Refusal, 'runner'):
+            guard.arm_rollback(self.state)
+        self.assertFalse(list(self.units.iterdir()))
+
+    def test_unscheduled_timer_blocks_apply(self):
+        for value in ('', 'n/a', '0', 'infinity'):
+            with self.subTest(value=value), patch.object(guard, 'run', return_value=success(value)), self.assertRaisesRegex(
+                    guard.Refusal, 'no scheduled deadline'):
+                guard.arm_rollback(self.state)
+
+    def test_equals_syntax_cannot_hide_ssh_overrides(self):
+        for directive in ('Match=User alice', 'Include=/other.conf'):
+            self.original.write_text(directive)
+            with self.subTest(directive=directive), self.assertRaisesRegex(guard.Refusal, 'unsupported'):
+                guard.ssh_configuration()
+
+    def test_expired_apply_stops_before_more_firewall_changes(self):
+        self.state['plan']['allow'] = ['tcp:22', 'tcp:443']
+        self.state['deadline'] = 500
+        with patch.object(guard, 'validate_effective'), patch.object(guard.time, 'time', side_effect=[499, 500]), \
+                patch.object(guard, 'run') as command, self.assertRaisesRegex(guard.Refusal, 'deadline elapsed'):
+            guard.change_configuration(self.state)
+        command.assert_called_once_with('ufw', 'allow', '22/tcp')
 
     def test_timer_persists_and_uses_backup_runner_not_original_source(self):
         with patch.object(guard, 'run', return_value=success('2033-05-18 03:33:20 UTC')):

@@ -189,6 +189,16 @@ class OvalReportTests(unittest.TestCase):
         self.assertEqual(len(report["findings"]), 2)
         self.assertEqual(report["findings"][0]["cves"], report["findings"][1]["cves"])
 
+    def test_successful_inventory_alone_is_not_security_coverage(self):
+        feed = feed_fixture()
+        definitions = feed.find(f"{{{D}}}definitions")
+        definitions.remove(definitions[1])
+        report = self.parse(results_fixture([(INVENTORY, "true")]), feed)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["counts"]["true"], 1)
+        self.assertEqual(report["findings"], [])
+        self.assertTrue(any("vulnerability or patch" in item for item in report["limitations"]))
+
     def test_missing_results_and_missing_definition_cannot_be_clean(self):
         cases = [results_fixture([]), results_fixture([(INVENTORY, "true")])]
         missing_results = results_fixture()

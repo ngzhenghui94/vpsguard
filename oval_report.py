@@ -315,6 +315,8 @@ def parse_results(results_path, feed_path, *, finding_classes=("vulnerability",)
         limitations.add("The feed must contain exactly one definitions section.")
     if not source:
         limitations.add("The feed contains no usable definitions.")
+    elif not any(definition["class"] in finding_classes for definition in source.values()):
+        limitations.add("The feed contains no selected vulnerability or patch definitions.")
     if platform_test_refs.difference(platform_tests):
         limitations.add("A source platform criterion has no unambiguous test definition.")
 

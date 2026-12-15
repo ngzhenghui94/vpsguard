@@ -23,7 +23,9 @@ sudo python3 vpsguard.py rollback TRANSACTION_ID
 
 Do not edit server configuration while a transaction is pending. Backups and the recovery runner live under root-owned `/var/lib/vpsguard`.
 
-Before applying, VPSGuard rechecks backup contents and approved configuration snapshots. An interrupted apply attempts immediate recovery; failed recovery keeps its retry service. Confirmation checks both IPv4 and IPv6 runtime firewall rules for drift. These checks do not make concurrent administrator changes safe: avoid them during a transaction. Finish existing transactions with their archived recovery runner before upgrading; older plans without runtime firewall baselines are refused by the updated CLI.
+Before applying, VPSGuard checks the backups and recovery runner. Once the timer is armed, it rechecks the approved files, APT inputs, live firewall, listeners and SSH proof age. If they changed or the proof expired, start over with a new plan. If the deadline expires during apply, VPSGuard attempts recovery instead of reporting success. Failed recovery keeps its retry service.
+
+Both IPv4 and IPv6 UFW user input rules must match the approved services. Confirmation also checks for changes to the live rules since apply. These checks do not make concurrent administrator changes safe. Finish existing transactions with their archived recovery runner before upgrading; older plans without runtime firewall baselines are refused by the updated CLI.
 
 ## Supported audit and scan targets
 
@@ -50,6 +52,8 @@ A configured stream is not a guarantee of vendor support entitlement, current co
 Publisher indexes are recorded in `profiles.py` and report provenance: [Canonical](https://security-metadata.canonical.com/oval/), [Debian](https://www.debian.org/security/oval/), [Red Hat](https://security.access.redhat.com/data/oval/v2/), [AlmaLinux](https://security.almalinux.org/oval/), [Oracle](https://linux.oracle.com/security/oval/), [Rocky](https://dl.rockylinux.org/pub/oval/) and [SUSE/openSUSE](https://ftp.suse.com/pub/projects/security/oval/).
 
 Audit checks SSH configuration, listeners, firewall observations, cached update metadata, privileged accounts and local Docker publishing. `ok` means that scoped collection succeeded without a known warning, not that the host is secure. It does not refresh repositories or install packages. Ubuntu `-security` candidate suites are only a partial security hint; Debian candidates are not classified using that heuristic. DNF/DNF5/YUM security advisories and Zypper security patches are cache-only observations. Missing/stale metadata, held or excluded packages, unsupported output and absent advisory coverage remain limitations; zero updates is not proof the host is patched. Container observations describe their local namespace, not the host's firewall or kernel.
+
+Empty listener output, incomplete SSH authentication settings and ambiguous account records produce `unknown`. Review any partial evidence even when a check could not finish.
 
 ## Supported hardening configuration
 
@@ -88,6 +92,8 @@ Run scans as root for authenticated local probe access. The output directory mus
 Read each finding's `class`: `vulnerability` identifies a matching vendor vulnerability definition; `patch` identifies an applicable vendor security advisory, not a complete inventory of CVEs. Security-advisory patch feeds are not interchangeable with CVE vulnerability feeds or a general all-updates inventory. A finding may reference multiple CVEs or none, and definition counts are not unique CVE counts. Coverage is limited to vendor-covered packages, releases, repositories and support entitlements.
 
 The feed is fetched over verified HTTPS; recorded SHA-256 hashes identify downloaded bytes but are not detached publisher signatures. XML inputs have a 2 GiB ceiling and are parsed incrementally by VPSGuard; OpenSCAP itself can still require substantial memory. Resource exhaustion, stale feeds, missing evidence and unsupported evaluations must be treated as incomplete, not as a clean bill of health.
+
+Inventory-only definitions cannot establish a complete scan. If the HTML report is missing or invalid, the scan is incomplete even when `summary.json` contains findings recovered from valid XML results.
 
 Exit codes:
 

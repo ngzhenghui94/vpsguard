@@ -201,27 +201,37 @@ def exposed_ports(text):
     return sorted(ports)
 
 
-def firewall_inventory(text):
+FIREWALL_PREFIXES = {'iptables-save': 'ufw-', 'ip6tables-save': 'ufw6-'}
+
+
+def firewall_inventory(text, prefix):
     table = None
     for raw in text.splitlines():
         line = raw.strip()
-        if not line or line.startswith('#') or line == 'COMMIT':
+        if not line or line.startswith('#'):
             continue
-        if line.startswith('*'):
+        if line == 'COMMIT' and table:
+            table = None
+        elif line.startswith('*') and table is None and len(line) > 1:
             table = line[1:]
-        elif line.startswith(':'):
-            chain = line[1:].split()[0]
-            if chain not in {'INPUT', 'FORWARD', 'OUTPUT', 'PREROUTING', 'POSTROUTING'} and not chain.startswith('ufw-'):
+        elif table and line.startswith(':'):
+            fields = line[1:].split()
+            if len(fields) != 3 or not re.fullmatch(r'\[\d+:\d+\]', fields[2]):
+                raise Refusal('Invalid firewall chain declaration: [REDACTED].')
+            chain = fields[0]
+            if chain not in {'INPUT', 'FORWARD', 'OUTPUT', 'PREROUTING', 'POSTROUTING'} and not chain.startswith(prefix):
                 raise Refusal('Unmanaged firewall chain [REDACTED]; Docker/CNI rules are not protected by UFW.')
         elif line.startswith('-A '):
             fields = shlex.split(line)
             if table != 'filter':
                 raise Refusal('Existing NAT/raw/mangle rules are unsupported; no firewall reset is performed.')
-            if not fields[1].startswith('ufw-'):
-                if len(fields) != 4 or fields[2] != '-j' or not fields[3].startswith('ufw-'):
+            if not fields[1].startswith(prefix):
+                if len(fields) != 4 or fields[2] != '-j' or not fields[3].startswith(prefix):
                     raise Refusal('Unmanaged firewall rule: [REDACTED].')
         else:
             raise Refusal('Unrecognized firewall inventory: [REDACTED].')
+    if table:
+        raise Refusal('Incomplete firewall inventory: missing COMMIT.')
 
 
 def ssh_configuration():
@@ -235,10 +245,11 @@ def ssh_configuration():
     include = 'Include /etc/ssh/sshd_config.d/*.conf'
     if not active or active[0] != include:
         raise Refusal(f'The first SSH directive must be exactly: {include}')
-    for path, text in [(SSH_MAIN, main)] + [(path, path.read_text()) for path in names]:
+    for path in [SSH_MAIN, *names]:
         trusted(path)
+        text = main if path == SSH_MAIN else path.read_text()
         for line in text.splitlines():
-            directive = line.strip().split(None, 1)
+            directive = line.strip().replace('=', ' ', 1).split(None, 1)
             if not directive or directive[0].startswith('#'):
                 continue
             if directive[0].lower() == 'match':
@@ -391,6 +402,8 @@ def unit_name(state):
 def arm_rollback(state):
     name = unit_name(state)
     runner = transaction_path(state['id']) / 'runner.py'
+    if not trusted(runner) or runner.read_bytes() != Path(__file__).read_bytes():
+        raise Refusal('Recovery runner missing or changed; prepare a new transaction.')
     deadline = datetime.datetime.fromtimestamp(state['deadline'], datetime.timezone.utc)
     service = ('[Unit]\nDescription=Restore vpsguard transaction\nAfter=local-fs.target\n'
                'StartLimitIntervalSec=0\n'
@@ -408,7 +421,7 @@ def arm_rollback(state):
     run('systemctl', 'enable', '--now', name + '.timer')
     run('systemctl', 'is-active', '--quiet', name + '.timer')
     next_time = run('systemctl', 'show', name + '.timer', '--property=NextElapseUSecRealtime', '--value').stdout.strip()
-    if not next_time or next_time == 'n/a':
+    if next_time in ('', 'n/a', '0', 'infinity'):
         raise Refusal('Rollback timer has no scheduled deadline; refusing changes.')
 
 
@@ -433,12 +446,16 @@ def prove_access(since):
     if not uid.isdecimal() or int(uid) == 0 or not user or pwd.getpwnam(user).pw_uid != int(uid):
         raise Refusal('Run through sudo from a non-root SSH account, not a root shell.')
     connection = os.environ.get('SSH_CONNECTION', '').split()
-    if len(connection) != 4 or not connection[1].isdecimal() or not connection[3].isdecimal():
+    if len(connection) != 4 or not all(re.fullmatch(r'[0-9]{1,5}', port) and 1 <= int(port) <= 65535
+                                       for port in (connection[1], connection[3])):
         raise Refusal('Preserve SSH_CONNECTION through sudo: sudo --preserve-env=SSH_CONNECTION ...')
     for address in (connection[0], connection[2]):
         try:
-            if ipaddress.ip_address(address).is_loopback:
-                raise Refusal('A separate external SSH client is required; loopback proofs are refused.')
+            ip = ipaddress.ip_address(address)
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+                ip = ip.ipv4_mapped
+            if ip.is_loopback or ip.is_unspecified:
+                raise Refusal('A separate external SSH client is required; loopback and unspecified addresses are refused.')
         except ValueError as exc:
             raise Refusal('Invalid SSH_CONNECTION address.') from exc
     pids = []
@@ -513,29 +530,34 @@ def validate_effective():
 
 
 def change_configuration(state):
+    def apply_command(*args):
+        if time.time() >= state['deadline']:
+            raise Refusal('Rollback deadline elapsed during apply.')
+        run(*args)
+
     atomic_write(SSH_DROP, SSH_TEXT, 0o644)
     atomic_write(APT_DROP, APT_TEXT, 0o644)
     validate_effective()
     # Add all service rules before changing policy or enabling the firewall; never reset it.
     for item in state['plan']['allow']:
         protocol, port = item.split(':')
-        run('ufw', 'allow', f'{port}/{protocol}')
-    run('ufw', 'default', 'deny', 'incoming')
-    run('ufw', 'default', 'allow', 'outgoing')
-    run('ufw', '--force', 'enable')
+        apply_command('ufw', 'allow', f'{port}/{protocol}')
+    apply_command('ufw', 'default', 'deny', 'incoming')
+    apply_command('ufw', 'default', 'allow', 'outgoing')
+    apply_command('ufw', '--force', 'enable')
     if not run('ufw', 'status').stdout.startswith('Status: active\n'):
         raise Refusal('UFW did not become active.')
-    run('systemctl', 'reload', 'ssh.service')
+    apply_command('systemctl', 'reload', 'ssh.service')
     run('systemctl', 'is-active', '--quiet', 'ssh.service')
 
 
 def firewall_snapshot():
     result = {}
-    for command in ('iptables-save', 'ip6tables-save'):
+    for command, prefix in FIREWALL_PREFIXES.items():
         saved = run(command)
         if saved.stderr.strip():
             raise Refusal('Firewall inspection reported uncertainty: [REDACTED].')
-        firewall_inventory(saved.stdout)
+        firewall_inventory(saved.stdout, prefix)
         result[command] = [' '.join(line.split()[:2]) if line.startswith(':') else line
                            for raw in saved.stdout.splitlines() for line in [raw.strip()]
                            if line and not line.startswith('#')]
@@ -547,7 +569,10 @@ def firewall_state(allow):
     if not run('ufw', 'status').stdout.startswith('Status: active\n'):
         raise Refusal('UFW is not active; rollback remains armed.')
     result = firewall_snapshot()
-    for lines in result.values():
+    for command, lines in result.items():
+        prefix = FIREWALL_PREFIXES[command]
+        before = prefix + 'before-input'
+        user = prefix + 'user-input'
         table = None
         filtering = []
         for line in lines:
@@ -560,14 +585,13 @@ def firewall_state(allow):
                     for parts in [line.split()] if len(parts) >= 2}
         if policies.get(':INPUT') != 'DROP' or policies.get(':OUTPUT') != 'ACCEPT':
             raise Refusal('Live firewall default policies do not match the approved plan.')
-        for source, target in (('INPUT', 'ufw-before-input'), ('ufw-before-input', 'ufw-user-input')):
+        for source, target in (('INPUT', before), (before, user)):
             if ['-A', source, '-j', target] not in rules:
                 raise Refusal('Live firewall is missing a required UFW input hook.')
-        for item in allow:
-            protocol, port = item.split(':')
-            if ['-A', 'ufw-user-input', '-p', protocol, '-m', protocol,
-                    '--dport', port, '-j', 'ACCEPT'] not in rules:
-                raise Refusal('Live firewall is missing an approved service rule.')
+        expected = {('-A', user, '-p', protocol, '-m', protocol, '--dport', port, '-j', 'ACCEPT')
+                    for protocol, port in (item.split(':') for item in allow)}
+        if {tuple(rule) for rule in rules if rule[1] == user} != expected:
+            raise Refusal('Live UFW user input rules differ from the approved services.')
     return result
 
 
@@ -735,10 +759,15 @@ def apply_plan(allow, approval, rollback_minutes):
         save_state(state)
         try:
             arm_rollback(state)
-            if time.time() >= state['deadline']:
+            if (snapshot() != plan['files'] or firewall_snapshot() != plan['firewall']
+                    or snapshot((APT_DROP.parent, Path('/etc/apt/apt.conf'))) != plan['apt_inputs']
+                    or exposed_ports(run('ss', '-H', '-lntu').stdout) != plan['listeners']):
+                raise Refusal('Configuration, firewall or listeners changed while arming; re-plan.')
+            now = time.time()
+            if now >= state['deadline']:
                 raise Refusal('Rollback deadline elapsed while arming; no hardening changes were started.')
-            if snapshot() != plan['files']:
-                raise Refusal('Configuration changed while arming; no hardening changes were started.')
+            if not 0 <= now - state['proof']['verified_at'] <= 600:
+                raise Refusal('Access proof expired while arming; prepare a new transaction.')
         except (Exception, KeyboardInterrupt) as exc:
             rollback_locked(state)
             raise Refusal(f'Apply aborted before hardening changes: {exc}') from exc
@@ -749,6 +778,8 @@ def apply_plan(allow, approval, rollback_minutes):
             state['changed_at'] = time.time()
             state['applied_files'] = snapshot()
             state['applied_firewall'] = firewall_state(plan['allow'])
+            if time.time() >= state['deadline']:
+                raise Refusal('Rollback deadline elapsed during apply.')
             state['status'] = 'applied'
             save_state(state)
         except (Exception, KeyboardInterrupt) as exc:

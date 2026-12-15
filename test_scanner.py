@@ -190,8 +190,23 @@ class ScannerTests(unittest.TestCase):
                 self.assertEqual(len(report["findings"]), 1)
                 self.assertEqual(report["provenance"]["engine"]["exit_code"], code)
 
+    def test_missing_html_keeps_findings_from_valid_xml_but_is_incomplete(self):
+        report, _, _, _ = self.scan(missing="report.html", result_xml=results("true"))
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual(report["counts"]["true"], 2)
+        self.assertEqual(report["findings"][0]["cves"], ["CVE-2026-1234"])
+        self.assertNotIn("report.html", report["artifacts"])
+        self.assertTrue(any("HTML report" in item for item in report["limitations"]))
+
+    def test_parser_memory_exhaustion_returns_safe_incomplete_summary(self):
+        with patch.object(scanner, "parse_results", side_effect=MemoryError("secret-token")):
+            report, _, _, _ = self.scan()
+        self.assertEqual(report["status"], "incomplete")
+        self.assertIn("out of memory during OVAL results parsing", " ".join(report["limitations"]))
+        self.assertNotIn("secret-token", json.dumps(report))
+
     def test_missing_malformed_and_empty_results_are_incomplete(self):
-        cases = [{"missing": "results.xml"}, {"missing": "report.html"},
+        cases = [{"missing": "results.xml"},
                  {"result_xml": b"<broken secret-token>"}, {"result_xml": b""},
                  {"result_xml": f'<oval_results xmlns="{R}"><results><system><definitions/></system></results></oval_results>'.encode()}]
         for index, case in enumerate(cases):
