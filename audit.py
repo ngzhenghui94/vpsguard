@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import socket
 import subprocess
 import time
 
@@ -25,7 +26,12 @@ _SSH_KEYS = _SSH_AUTH.keys() | {
     "port", "listenaddress", "authenticationmethods",
     "usepam", "allowusers", "allowgroups", "denyusers",
     "denygroups", "maxauthtries", "x11forwarding", "allowtcpforwarding",
+    "kexalgorithms", "hostkeyalgorithms", "hostkey",
 }
+_TLS_PORTS = {443, 465, 636, 853, 993, 995, 8443}
+# IANA TLS supported groups, offered in preference order.
+_TLS_GROUPS = {4588: "X25519MLKEM768", 4587: "SecP256r1MLKEM768", 4589: "SecP384r1MLKEM1024",
+               514: "MLKEM1024", 513: "MLKEM768", 29: "x25519", 23: "secp256r1", 24: "secp384r1"}
 
 
 def _run(args):
@@ -81,6 +87,7 @@ def _ssh():
     malformed = False
     for line in text.splitlines():
         key, _, value = line.partition(" ")
+        key = key.lower()  # Newer OpenSSH prints mixed-case names.
         if key not in _SSH_KEYS:
             continue
         value = value.strip()
@@ -400,8 +407,107 @@ def _docker():
                   "was queried; rootless daemons, host networking and other runtimes are not covered.")
 
 
+def _client_hello():
+    def vector(data, size=2):
+        return len(data).to_bytes(size, "big") + data
+
+    def u16(*values):
+        return b"".join(value.to_bytes(2, "big") for value in values)
+
+    extensions = b"".join(u16(kind) + vector(body) for kind, body in (
+        (10, vector(u16(*_TLS_GROUPS))),
+        (11, vector(b"\0", 1)),
+        (13, vector(u16(0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807, 0x0401, 0x0501, 0x0601,
+                        0x0904, 0x0905, 0x0906))),
+        (43, vector(u16(0x0304, 0x0303), 1)),
+        # No key share: a TLS 1.3 server must name its chosen group before any key exchange.
+        (51, vector(b"")),
+    ))
+    ciphers = u16(0x1301, 0x1302, 0x1303, 0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8)
+    body = (u16(0x0303) + os.urandom(32) + vector(os.urandom(32), 1) + vector(ciphers)
+            + vector(b"\0", 1) + vector(extensions))
+    return b"\x16" + u16(0x0301) + vector(b"\x01" + vector(body, 3))
+
+
+def _tls_key_exchange(address, port):
+    """Name the key exchange a TLS server picks when offered post-quantum groups first."""
+    deadline = time.monotonic() + 5
+    reply, size = b"", 0
+    with socket.create_connection((address, port), timeout=5) as connection:
+        connection.sendall(_client_hello())
+        while len(reply) < 9 + size:
+            connection.settimeout(max(deadline - time.monotonic(), 0.001))
+            chunk = connection.recv(4096)
+            reply += chunk
+            if not chunk or reply[0] != 0x16:
+                raise ValueError("No TLS ServerHello")
+            if len(reply) >= 9:
+                size = int.from_bytes(reply[6:9], "big")
+                if reply[5] != 2 or not 38 <= size <= 2048:
+                    raise ValueError("Invalid ServerHello")
+    hello = reply[9:9 + size]
+    position = 40 + hello[34]
+    extensions = {}
+    while position < size:
+        end = position + 4 + int.from_bytes(hello[position + 2:position + 4], "big")
+        extensions[int.from_bytes(hello[position:position + 2], "big")] = hello[position + 4:end]
+        position = end
+    if 43 not in extensions:
+        return "TLS 1.2 or older"
+    group = _TLS_GROUPS.get(int.from_bytes(extensions.get(51, b"")[:2], "big"))
+    if group is None:
+        raise ValueError("Unrecognized TLS group")
+    return group
+
+
+def _quantum(ssh, listeners):
+    settings = ssh["data"].get("settings", {})
+    algorithms = [name for name in settings.get("kexalgorithms", [""])[0].split(",") if name]
+    safe = [name for name in algorithms if name.startswith(("mlkem", "sntrup761"))]
+    complete = bool(algorithms) and listeners["status"] == "ok"
+    host_keys = []
+    for path in settings.get("hostkey", []):
+        try:
+            host_keys.append(Path(path + ".pub").read_text().split()[0])
+        except FileNotFoundError:
+            # sshd -T also lists default key paths that were never generated.
+            complete &= not Path(path).exists()
+        except (OSError, UnicodeError, IndexError):
+            complete = False
+    accepted = settings.get("hostkeyalgorithms", [""])[0].split(",")
+    tls = []
+    for listener in listeners["data"].get("listeners", []):
+        if listener["protocol"] != "tcp" or listener["port"] not in _TLS_PORTS:
+            continue
+        address = {"*": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(
+            listener["address"], listener["address"])
+        if ":" not in address:
+            address = address.partition("%")[0]
+        try:
+            chosen = _tls_key_exchange(address, listener["port"])
+        except (OSError, ValueError, IndexError):
+            chosen = None
+            complete = False
+        tls.append({"address": listener["address"], "port": listener["port"], "key_exchange": chosen,
+                    "post_quantum": None if chosen is None else "MLKEM" in chosen})
+    return _check("ok" if complete and host_keys else "unknown", {
+        "ssh_post_quantum_key_exchange": safe if algorithms else None,
+        "ssh_classical_fallback": len(safe) < len(algorithms) if algorithms else None,
+        "ssh_host_key_types": host_keys,
+        "ssh_post_quantum_host_key": any(key.startswith("ssh-mldsa") and key in accepted
+                                         for key in host_keys) if host_keys else None,
+        "tls": tls,
+    }, "Not proof that the host is quantum-proof. Post-quantum key exchange protects recorded traffic "
+       "only when the client supports it too. TLS covers local TCP listeners on ports "
+       + ", ".join(map(str, sorted(_TLS_PORTS))) + " without a server name; per-site settings, QUIC, "
+       "STARTTLS and upstream proxies or CDNs may differ. TLS certificates, user SSH keys, VPNs, "
+       "application encryption and package signatures are not assessed.")
+
+
 def run_audit():
     """Return JSON-safe observations without changing configuration, packages, services or firewall rules.
+
+    Local listeners on well-known TLS ports receive one unfinished TLS handshake.
 
     ``checks`` maps names to ``status`` (ok/warning/unknown), ``data`` and ``note``.
     ``ok`` means the scoped observation succeeded without a known warning, not that
@@ -420,7 +526,8 @@ def run_audit():
     for name, collect in (("ssh", _ssh), ("listeners", _listeners), ("firewall", _firewall),
                           ("security_updates", lambda: _updates(profile)),
                           ("privileged_accounts", lambda: _accounts(profile["family"])),
-                          ("docker", _docker)):
+                          ("docker", _docker),
+                          ("quantum", lambda: _quantum(checks["ssh"], checks["listeners"]))):
         try:
             checks[name] = collect()
         except (OSError, ValueError):
@@ -440,6 +547,22 @@ def run_audit():
         if account["uid"] == 0 and account["name"] != "root":
             report["findings"].append({"check": "privileged_accounts", "severity": "warning",
                                        "message": f"Additional UID 0 account: {account['name']}"})
+    quantum = checks["quantum"]["data"]
+    if quantum.get("ssh_post_quantum_key_exchange") == []:
+        report["findings"].append({"check": "quantum", "severity": "warning",
+                                   "message": "SSH offers no post-quantum key exchange; recorded sessions "
+                                              "could be decrypted by a future quantum computer."})
+    if quantum.get("ssh_post_quantum_host_key") is False:
+        report["findings"].append({"check": "quantum", "severity": "warning",
+                                   "message": "SSH host keys are classical only. Less urgent than key exchange: "
+                                              "forging them needs a quantum computer at connection time. "
+                                              "OpenSSH 10.6 or later supports ssh-mldsa44-ed25519."})
+    for service in quantum.get("tls", []):
+        if service["post_quantum"] is False:
+            report["findings"].append({"check": "quantum", "severity": "warning",
+                                       "message": f"TLS on {service['address']} port {service['port']} chose "
+                                                  f"{service['key_exchange']} although post-quantum key "
+                                                  "exchange was offered."})
     for finding in report["findings"]:
         if finding["severity"] == "warning" and checks[finding["check"]]["status"] == "ok":
             checks[finding["check"]]["status"] = "warning"

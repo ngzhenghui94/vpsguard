@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -70,6 +71,9 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(len(result["data"]["settings"]["listenaddress"]), 2)
         self.assertNotIn("secret-token", json.dumps(result))
         self.assertIn("Match", result["note"])
+        mixed = text.replace("permitrootlogin", "PermitRootLogin").replace("port 22", "Port 22")
+        with patch.object(audit, "_run", return_value=(mixed, None)):
+            self.assertEqual(audit._ssh(), result)
         with patch.object(audit, "_run", return_value=("", None)):
             self.assertEqual(audit._ssh()["status"], "unknown")
 
@@ -191,9 +195,9 @@ class AuditTests(unittest.TestCase):
                 patch.object(audit, "_run", return_value=(None, "Command is not installed.")):
             report = audit.run_audit()
         self.assertTrue(report["supported"])
-        self.assertEqual(len(report["checks"]), 6)
+        self.assertEqual(len(report["checks"]), 7)
         self.assertTrue(all(check["status"] == "unknown" for check in report["checks"].values()))
-        self.assertEqual(len(report["findings"]), 6)
+        self.assertEqual(len(report["findings"]), 7)
         json.dumps(report)
 
     def test_empty_command_output_does_not_establish_security_state(self):
@@ -307,7 +311,7 @@ class AuditTests(unittest.TestCase):
                     patch.object(audit, "_run", return_value=(None, "Command is not installed.")), \
                     patch.object(audit, "_docker", return_value=audit._check("ok", {"published_ports": []})) as docker:
                 report = audit.run_audit()
-            self.assertEqual(len(report["checks"]), 6)
+            self.assertEqual(len(report["checks"]), 7)
             self.assertEqual(report["checks"]["ssh"]["status"], "unknown")
             self.assertEqual(report["checks"]["docker"]["status"], "ok")
             docker.assert_called_once_with()
@@ -387,7 +391,7 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(report["profile"]["version"], version)
             self.assertEqual(report["profile"]["family"], family)
             self.assertEqual(report["checks"]["security_updates"]["data"]["backend"], backend)
-            self.assertEqual(len(report["checks"]), 6)
+            self.assertEqual(len(report["checks"]), 7)
             self.assertCountEqual([call.args[0] for call in run.call_args_list], common + [query])
             json.dumps(report)
 
@@ -525,6 +529,69 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(backend["status"], "unknown")
         self.assertTrue(backend["data"]["active"])
         self.assertEqual(backend["note"], error)
+
+    def _probe(self, reply):
+        client, server = socket.socketpair()
+        with server:
+            server.sendall(reply)
+            server.shutdown(socket.SHUT_WR)
+            with patch.object(audit.socket, "create_connection", return_value=client):
+                return audit._tls_key_exchange("127.0.0.1", 443)
+
+    @staticmethod
+    def _server_hello(extensions):
+        body = (b"\x03\x03" + bytes(32) + b"\x20" + bytes(32) + b"\x13\x01\0"
+                + len(extensions).to_bytes(2, "big") + extensions)
+        message = b"\x02" + len(body).to_bytes(3, "big") + body
+        return b"\x16\x03\x03" + len(message).to_bytes(2, "big") + message
+
+    def test_tls_probe_reads_the_group_the_server_chose(self):
+        version = bytes.fromhex("002b00020304")
+        for group, name in ((b"\x11\xec", "X25519MLKEM768"), (b"\0\x1d", "x25519")):
+            with self.subTest(name=name):
+                self.assertEqual(self._probe(self._server_hello(version + b"\0\x33\0\x02" + group)), name)
+        self.assertEqual(self._probe(self._server_hello(b"\xff\x01\0\x01\0")), "TLS 1.2 or older")
+
+    def test_tls_probe_rejects_alerts_plaintext_and_malformed_replies(self):
+        hello = self._server_hello(bytes.fromhex("002b00020304"))
+        for reply in (b"", b"\x15\x03\x03\0\x02\x02\x28", b"HTTP/1.1 400 Bad Request\r\n\r\n",
+                      hello, hello[:20], b"\x16\x03\x03\xff\xff\x02\xff\xff\xff"):
+            with self.subTest(reply=reply[:8]), self.assertRaises(ValueError):
+                self._probe(reply)
+
+    def _quantum_report(self, kex, key_type, chosen):
+        with tempfile.TemporaryDirectory() as directory:
+            key = Path(directory, "host_key")
+            key.with_name("host_key.pub").write_text(f"{key_type} AAAA root@host\n")
+            settings = {"kexalgorithms": [kex], "hostkeyalgorithms": ["ssh-mldsa44-ed25519,ssh-ed25519"],
+                        "hostkey": [str(key), str(Path(directory, "never_generated"))]}
+            listeners = [{"protocol": "tcp", "address": "*", "port": 443},
+                         {"protocol": "tcp", "address": "*", "port": 3306},
+                         {"protocol": "udp", "address": "*", "port": 443}]
+            with patch.object(audit.platform, "system", return_value="Linux"), \
+                    patch.object(audit, "_os_release", return_value={"ID": "ubuntu", "VERSION_ID": "24.04"}), \
+                    patch.object(audit, "_run", return_value=(None, "Command is not installed.")), \
+                    patch.object(audit, "_ssh", return_value=audit._check("ok", {"settings": settings})), \
+                    patch.object(audit, "_listeners", return_value=audit._check("ok", {"listeners": listeners})), \
+                    patch.object(audit, "_tls_key_exchange", side_effect=[chosen]) as probe:
+                report = audit.run_audit()
+        probe.assert_called_once_with("127.0.0.1", 443)
+        json.dumps(report)
+        return report["checks"]["quantum"], [finding["message"] for finding in report["findings"]
+                                             if finding["check"] == "quantum" and finding["severity"] == "warning"]
+
+    def test_quantum_check_warns_for_each_classical_part(self):
+        check, warnings = self._quantum_report(
+            "mlkem768x25519-sha256,curve25519-sha256", "ssh-mldsa44-ed25519", "X25519MLKEM768")
+        self.assertEqual((check["status"], warnings), ("ok", []))
+        self.assertTrue(check["data"]["ssh_classical_fallback"])
+        check, warnings = self._quantum_report("curve25519-sha256", "ssh-ed25519", "x25519")
+        self.assertEqual((check["status"], len(warnings)), ("warning", 3))
+
+    def test_quantum_check_stays_unknown_when_a_tls_probe_fails(self):
+        check, warnings = self._quantum_report("curve25519-sha256", "ssh-mldsa44-ed25519", TimeoutError())
+        self.assertEqual((check["status"], len(warnings)), ("unknown", 1))
+        self.assertIsNone(check["data"]["tls"][0]["post_quantum"])
 
 
 if __name__ == "__main__":
