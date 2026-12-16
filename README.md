@@ -1,16 +1,62 @@
 # VPSGuard
 
-A Python-standard-library command-line tool for read-only Linux auditing and vendor OVAL package scanning. **Hardening remains restricted to Ubuntu 24.04 LTS** and requires explicit approval; broader audit/scan support does not authorize configuration changes on other distributions.
+VPSGuard runs **on the Linux server you want to check**. Start with a read-only audit. You can also check installed packages against vendor security advisories or, on Ubuntu 24.04 LTS only, approve changes to SSH, the firewall and automatic updates.
 
-## Usage
+## Quick start
+
+### 1. Copy VPSGuard to your server
+
+On your Mac or workstation, open a terminal in this project folder. Replace `user@your-vps` with your SSH login and server address. Use a new folder so you don't overwrite an existing installation.
 
 ```sh
-python3 vpsguard.py                 # Read-only JSON audit
-sudo python3 vpsguard.py plan --allow tcp:22 --allow tcp:443
-sudo python3 vpsguard.py apply --allow tcp:22 --allow tcp:443 --approve DIGEST
+ssh user@your-vps 'mkdir -m 700 ~/vpsguard' &&
+scp vpsguard.py audit.py profiles.py scanner.py oval_report.py user@your-vps:~/vpsguard/
 ```
 
-Replace the example ports with every externally bound TCP/UDP service you intend to keep, including the actual SSH port. Use `--allow udp:PORT` for UDP. Review the entire plan and replace `DIGEST` with its exact SHA-256 digest.
+### 2. Run a read-only audit
+
+Log in to the server:
+
+```sh
+ssh user@your-vps
+```
+
+Run the remaining commands **on the server**. You'll need Python 3.10 or newer. The audit needs no extra Python packages.
+
+```sh
+cd ~/vpsguard
+python3 --version
+python3 vpsguard.py audit
+```
+
+The JSON report covers SSH, listening ports, firewall rules, updates, privileged accounts, Docker and post-quantum encryption. Review warnings first. `unknown` means VPSGuard couldn't verify a check. If permissions limited the results, rerun with `sudo python3 vpsguard.py audit`. Keep the report private.
+
+### 3. Optional: scan installed packages
+
+Check [distribution support](#supported-audit-and-scan-targets) and [install OpenSCAP](#vulnerability-scanning) first. Then choose a **new** report directory for each scan:
+
+```sh
+sudo python3 vpsguard.py scan --output /var/lib/vpsguard-scan-001
+sudo less /var/lib/vpsguard-scan-001/summary.json
+```
+
+The scan downloads vendor definitions and writes reports without installing fixes. Exit code `2` means findings were detected; `1` means the scan was incomplete or failed.
+
+## Optional: harden Ubuntu 24.04 LTS
+
+Check the [hardening requirements](#supported-hardening-configuration) first. Keep a backup and provider-console access in case you lose SSH access.
+
+Preview the changes without applying them. Replace the example ports with every externally bound TCP/UDP service you intend to keep, including the **actual SSH port**. Use `--allow udp:PORT` for UDP.
+
+```sh
+sudo python3 vpsguard.py plan --allow tcp:22 --allow tcp:443
+```
+
+Review the entire plan. Only if you approve it, repeat the same port list and replace `DIGEST` with the plan's exact SHA-256 digest:
+
+```sh
+sudo python3 vpsguard.py apply --allow tcp:22 --allow tcp:443 --approve DIGEST
+```
 
 The first `apply` prepares a transaction without changing configuration. Follow its printed command from a **new, independent SSH connection** authenticated with a key as a non-root sudo user. Disable SSH multiplexing (`ssh -o ControlMaster=no -o ControlPath=none user@host`) so an old connection cannot count as new access. Then repeat the identical `apply` command within ten minutes.
 
@@ -85,11 +131,7 @@ Use **Python 3.10 or later** for the CLI: scanning calls `platform.freedesktop_o
 
 Refresh native repository metadata as needed before manual installation (for example, `sudo apt-get update`). Installing OpenSCAP does not enable scans on audit-only targets or bypass stale-feed rejection. VPSGuard itself installs no packages.
 
-```sh
-sudo python3 vpsguard.py scan --output /var/lib/vpsguard-scan-001
-```
-
-Run scans as root for authenticated local probe access. The output directory must not already exist. Scanning downloads definitions and writes local evidence; it does not install fixes or modify firewall/SSH settings. `summary.json` contains definition-level findings, vendor severity and CVE references where supplied, evaluation counts, limitations and feed provenance. Raw OVAL results and an HTML report provide supporting evidence.
+After installation, run the [quick-start scan](#3-optional-scan-installed-packages) as root for authenticated local probe access. `summary.json` contains definition-level findings, vendor severity and CVE references where supplied, evaluation counts, limitations and feed provenance. Raw OVAL results and an HTML report provide supporting evidence.
 
 Read each finding's `class`: `vulnerability` identifies a matching vendor vulnerability definition; `patch` identifies an applicable vendor security advisory, not a complete inventory of CVEs. Security-advisory patch feeds are not interchangeable with CVE vulnerability feeds or a general all-updates inventory. A finding may reference multiple CVEs or none, and definition counts are not unique CVE counts. Coverage is limited to vendor-covered packages, releases, repositories and support entitlements.
 
