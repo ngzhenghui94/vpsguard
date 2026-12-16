@@ -77,6 +77,27 @@ class AuditTests(unittest.TestCase):
         with patch.object(audit, "_run", return_value=("", None)):
             self.assertEqual(audit._ssh()["status"], "unknown")
 
+    def test_ssh_ciphers_and_macs_outside_the_hardened_set_are_flagged(self):
+        base = ("port 22\npermitrootlogin no\npasswordauthentication no\npubkeyauthentication yes\n"
+                "kbdinteractiveauthentication no\npermitemptypasswords no\n")
+        for extra, flagged in (
+                ("ciphers aes256-gcm@openssh.com\nmacs hmac-sha2-512-etm@openssh.com\n", []),
+                ("ciphers aes256-gcm@openssh.com,aes128-ctr\n"
+                 "macs hmac-sha1,hmac-sha2-256-etm@openssh.com,umac-64@openssh.com\n",
+                 ["ciphers outside the hardened set: aes128-ctr.",
+                  "macs outside the hardened set: hmac-sha1, umac-64@openssh.com."])):
+            def command(args, text=base + extra):
+                return (text, None) if args[0] == "sshd" else (None, "Command is not installed.")
+
+            with self.subTest(flagged=flagged), patch.object(audit.platform, "system", return_value="Linux"), \
+                    patch.object(audit, "_os_release", return_value={"ID": "ubuntu", "VERSION_ID": "24.04"}), \
+                    patch.object(audit, "_cache_age", return_value=None), \
+                    patch.object(audit, "_run", side_effect=command):
+                report = audit.run_audit()
+            self.assertEqual([finding["message"] for finding in report["findings"] if finding["check"] == "ssh"],
+                             ["SSH offers " + message for message in flagged])
+            self.assertEqual(report["checks"]["ssh"]["status"], "warning" if flagged else "ok")
+
     def test_listeners_parse_ipv6_udp_and_wildcards(self):
         text = ("tcp LISTEN 0 128 [::]:22 [::]:*\n"
                 "udp UNCONN 0 0 127.0.0.53%lo:53 0.0.0.0:*\n"
@@ -559,7 +580,7 @@ class AuditTests(unittest.TestCase):
             with self.subTest(reply=reply[:8]), self.assertRaises(ValueError):
                 self._probe(reply)
 
-    def _quantum_report(self, kex, key_type, chosen, gssapi="no", offer=None):
+    def _quantum_report(self, kex, key_type, chosen, gssapi="no", offer=None, fallback=audit._Refused()):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory, "host_key")
             key.with_name("host_key.pub").write_text(f"{key_type} AAAA root@host\n")
@@ -578,9 +599,11 @@ class AuditTests(unittest.TestCase):
                     patch.object(audit, "_ssh", return_value=audit._check("ok", {"settings": settings})), \
                     patch.object(audit, "_listeners", return_value=audit._check("ok", {"listeners": listeners})), \
                     patch.object(audit, "ssh_kex_offer", side_effect=[offer]), \
-                    patch.object(audit, "_tls_key_exchange", side_effect=[chosen]) as probe:
+                    patch.object(audit, "_tls_key_exchange", side_effect=[chosen, fallback]) as probe:
                 report = audit.run_audit()
-        probe.assert_called_once_with("127.0.0.1", 443)
+        self.assertEqual(probe.call_args_list[0].args, ("127.0.0.1", 443))
+        self.assertEqual([call.args[2:] for call in probe.call_args_list[1:]],
+                         [(audit._TLS_FALLBACK,)] * (chosen in ("X25519MLKEM768", "SecP256r1MLKEM768", "MLKEM768")))
         json.dumps(report)
         return report["checks"]["quantum"], [finding["message"] for finding in report["findings"]
                                              if finding["check"] == "quantum" and finding["severity"] == "warning"]
@@ -607,6 +630,19 @@ class AuditTests(unittest.TestCase):
         check, warnings = self._quantum_report("mlkem768x25519-sha256", "ssh-mldsa44-ed25519", "MLKEM1024")
         self.assertTrue(check["data"]["tls"][0]["post_quantum"])
         self.assertIn("MLKEM1024 instead of ML-KEM-768", warnings[0])
+
+    def test_tls_service_that_accepts_a_fallback_does_not_enforce_mlkem768(self):
+        with self.assertRaises(audit._Refused):
+            self._probe(b"\x15\x03\x03\0\x02\x02\x28")
+        for fallback, expected in ((audit._Refused(), ("ok", True, 0)), ("x25519", ("warning", False, 1)),
+                                   ("TLS 1.2 or older", ("warning", False, 1)),
+                                   (TimeoutError(), ("unknown", None, 0)), (ValueError(), ("unknown", None, 0))):
+            with self.subTest(fallback=fallback):
+                check, warnings = self._quantum_report("mlkem768x25519-sha256", "ssh-mldsa44-ed25519",
+                                                       "X25519MLKEM768", fallback=fallback)
+                self.assertEqual((check["status"], check["data"]["tls"][0]["mlkem768_only"], len(warnings)),
+                                 expected)
+                self.assertTrue(all("still accepts " + fallback in warning for warning in warnings))
 
     def test_running_ssh_daemon_outranks_compliant_files(self):
         required = "mlkem768x25519-sha256"

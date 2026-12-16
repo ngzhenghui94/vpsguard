@@ -11,7 +11,7 @@ import subprocess
 import time
 
 from profiles import select_profile
-from vpsguard import ssh_kex_offer
+from vpsguard import SSH_CIPHERS, SSH_MACS, ssh_kex_offer
 
 
 _TIMEOUT = 15
@@ -27,12 +27,18 @@ _SSH_KEYS = _SSH_AUTH.keys() | {
     "port", "listenaddress", "authenticationmethods",
     "usepam", "allowusers", "allowgroups", "denyusers",
     "denygroups", "maxauthtries", "x11forwarding", "allowtcpforwarding",
-    "kexalgorithms", "gssapikeyexchange", "hostkeyalgorithms", "hostkey",
+    "kexalgorithms", "gssapikeyexchange", "hostkeyalgorithms", "hostkey", "ciphers", "macs",
 }
 _TLS_PORTS = {443, 465, 636, 853, 993, 995, 8443}
 # IANA TLS supported groups, offered in preference order.
 _TLS_GROUPS = {4588: "X25519MLKEM768", 4587: "SecP256r1MLKEM768", 513: "MLKEM768",
-               4589: "SecP384r1MLKEM1024", 514: "MLKEM1024", 29: "x25519", 23: "secp256r1", 24: "secp384r1"}
+               4589: "SecP384r1MLKEM1024", 514: "MLKEM1024", 29: "x25519", 23: "secp256r1", 24: "secp384r1",
+               30: "x448", 25: "secp521r1", 256: "ffdhe2048", 257: "ffdhe3072"}
+_TLS_FALLBACK = {group: name for group, name in _TLS_GROUPS.items() if not name.endswith("MLKEM768")}
+
+
+class _Refused(ValueError):
+    """A TLS alert: the server accepts nothing that was offered."""
 
 
 def _run(args):
@@ -408,7 +414,7 @@ def _docker():
                   "was queried; rootless daemons, host networking and other runtimes are not covered.")
 
 
-def _client_hello():
+def _client_hello(groups):
     def vector(data, size=2):
         return len(data).to_bytes(size, "big") + data
 
@@ -416,7 +422,7 @@ def _client_hello():
         return b"".join(value.to_bytes(2, "big") for value in values)
 
     extensions = b"".join(u16(kind) + vector(body) for kind, body in (
-        (10, vector(u16(*_TLS_GROUPS))),
+        (10, vector(u16(*groups))),
         (11, vector(b"\0", 1)),
         (13, vector(u16(0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807, 0x0401, 0x0501, 0x0601,
                         0x0904, 0x0905, 0x0906))),
@@ -430,16 +436,18 @@ def _client_hello():
     return b"\x16" + u16(0x0301) + vector(b"\x01" + vector(body, 3))
 
 
-def _tls_key_exchange(address, port):
-    """Name the key exchange a TLS server picks when offered post-quantum groups first."""
+def _tls_key_exchange(address, port, groups=_TLS_GROUPS):
+    """Name the key exchange a TLS server picks from the offered groups, post-quantum first."""
     deadline = time.monotonic() + 5
     reply, size = b"", 0
     with socket.create_connection((address, port), timeout=5) as connection:
-        connection.sendall(_client_hello())
+        connection.sendall(_client_hello(groups))
         while len(reply) < 9 + size:
             connection.settimeout(max(deadline - time.monotonic(), 0.001))
             chunk = connection.recv(4096)
             reply += chunk
+            if reply[:1] == b"\x15":
+                raise _Refused("TLS alert")
             if not chunk or reply[0] != 0x16:
                 raise ValueError("No TLS ServerHello")
             if len(reply) >= 9:
@@ -502,8 +510,19 @@ def _quantum(ssh, listeners):
             offers.append(found)
             running.append(entry | {"key_exchange_offer": found})
         else:
+            fallback, only = None, None if found is None else False
+            if found and found.endswith("MLKEM768"):
+                try:
+                    # The same hello without ML-KEM-768: only an alert shows nothing else is accepted.
+                    fallback = _tls_key_exchange(address, listener["port"], _TLS_FALLBACK)
+                except _Refused:
+                    only = True
+                except (OSError, ValueError, IndexError):
+                    only = None
+                    complete = False
             tls.append(entry | {"key_exchange": found,
-                                "post_quantum": None if found is None else "MLKEM" in found})
+                                "post_quantum": None if found is None else "MLKEM" in found,
+                                "fallback_key_exchange": fallback, "mlkem768_only": only})
     known = [offer for offer in offers if offer is not None]
     stray = gssapi or any(offer != ["mlkem768x25519-sha256"] for offer in known)
     return _check("ok" if complete and host_keys else "unknown", {
@@ -563,6 +582,13 @@ def run_audit():
     if any(value != "no" for value in settings.get("permitrootlogin", [])):
         report["findings"].append({"check": "ssh", "severity": "warning",
                                    "message": "Global SSH configuration permits some form of root login."})
+    for key, hardened in (("ciphers", SSH_CIPHERS), ("macs", SSH_MACS)):
+        extra = sorted({name for value in settings.get(key, []) for name in value.split(",")}
+                       - set(hardened.split(",")))
+        if extra:
+            report["findings"].append({"check": "ssh", "severity": "warning",
+                                       "message": f"SSH offers {key} outside the hardened set: "
+                                                  f"{', '.join(extra)}."})
     for account in checks["privileged_accounts"]["data"].get("accounts", []):
         if account["uid"] == 0 and account["name"] != "root":
             report["findings"].append({"check": "privileged_accounts", "severity": "warning",
@@ -583,6 +609,11 @@ def run_audit():
             report["findings"].append({"check": "quantum", "severity": "warning",
                                        "message": f"TLS on {service['address']} port {service['port']} chose "
                                                   f"{chosen} instead of ML-KEM-768."})
+        elif service["mlkem768_only"] is False:
+            report["findings"].append({"check": "quantum", "severity": "warning",
+                                       "message": f"TLS on {service['address']} port {service['port']} prefers "
+                                                  "ML-KEM-768 but still accepts "
+                                                  f"{service['fallback_key_exchange']}."})
     for finding in report["findings"]:
         if finding["severity"] == "warning" and checks[finding["check"]]["status"] == "ok":
             checks[finding["check"]]["status"] = "warning"

@@ -243,10 +243,10 @@ class RunningDaemonTests(unittest.TestCase):
             with self.subTest(reply=reply[:12]), self.assertRaises(ValueError):
                 self.offer(reply)
 
-    def running(self, offers, addresses=('0.0.0.0:22', '[::]:22'), wait=0):
+    def running(self, offers, addresses=('0.0.0.0:22', '[::]:22'), wait=0, exact=True):
         with patch.object(guard, '_sshd_settings', return_value={'listenaddress': list(addresses)}), \
                 patch.object(guard, 'ssh_kex_offer', side_effect=offers) as probe, patch.object(guard.time, 'sleep'):
-            guard.validate_running(wait)
+            guard.validate_running(wait, exact)
         return [call.args for call in probe.call_args_list]
 
     def test_every_listen_address_must_offer_only_mlkem768(self):
@@ -258,6 +258,13 @@ class RunningDaemonTests(unittest.TestCase):
                 self.running(offers)
         with self.assertRaisesRegex(guard.Refusal, 'ML-KEM-768'):
             self.running([], addresses=('0.0.0.0:22 rdomain blue',))
+
+    def test_before_hardening_the_running_daemon_must_already_offer_mlkem768(self):
+        mixed = ['curve25519-sha256', guard.SSH_KEX]
+        self.running([mixed, self.only], exact=False)
+        for offers in ([mixed, ['curve25519-sha256']], [mixed, TimeoutError()]):
+            with self.subTest(offers=offers), self.assertRaisesRegex(guard.Refusal, 're-plan'):
+                self.running(offers, exact=False)
 
     def test_reload_in_progress_is_retried_until_the_new_daemon_answers(self):
         stale = self.only + ['curve25519-sha256']
@@ -618,6 +625,17 @@ class StorageTests(unittest.TestCase):
                     self.assertRaisesRegex(guard.Refusal, 'kexalgorithms'):
                 guard.change_configuration(self.state)
             self.assertIn('KexAlgorithms mlkem768x25519-sha256', self.drop.read_text().splitlines())
+            self.assertFalse(any(call.args[0] in ('ufw', 'systemctl') for call in run.call_args_list))
+
+    def test_apply_refuses_an_effective_cipher_or_mac_fallback_before_reload(self):
+        self.state['plan']['allow'] = ['tcp:22']
+        for key, weak in (('ciphers', 'aes128-ctr'), ('macs', 'hmac-sha1')):
+            effective = ''.join(f'{line},{weak}\n' if line.startswith(key) else line + '\n'
+                                for line in guard.SSH_TEXT.lower().splitlines())
+            with self.subTest(key=key), patch.object(guard, 'run', return_value=success(effective)) as run, \
+                    self.assertRaisesRegex(guard.Refusal, key):
+                guard.change_configuration(self.state)
+            self.assertIn('Ciphers aes256-gcm@openssh.com', self.drop.read_text().splitlines())
             self.assertFalse(any(call.args[0] in ('ufw', 'systemctl') for call in run.call_args_list))
 
     def test_expired_apply_stops_before_more_firewall_changes(self):

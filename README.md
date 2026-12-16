@@ -58,10 +58,10 @@ Review the entire plan. Only if you approve it, repeat the same port list and re
 sudo python3 vpsguard.py apply --allow tcp:22 --allow tcp:443 --approve DIGEST
 ```
 
-The first `apply` prepares a transaction without changing configuration. **Hardening removes every SSH key exchange except ML-KEM-768 with X25519.** Test a new, independent connection from your workstation as a non-root sudo user with a public key:
+The first `apply` prepares a transaction without changing configuration. **Hardening removes every SSH key exchange except ML-KEM-768 with X25519, and every cipher except AES-256-GCM.** Test a new, independent connection from your workstation as a non-root sudo user with a public key:
 
 ```sh
-ssh -o KexAlgorithms=mlkem768x25519-sha256 -o ControlMaster=no -o ControlPath=none user@host
+ssh -o KexAlgorithms=mlkem768x25519-sha256 -o Ciphers=aes256-gcm@openssh.com -o ControlMaster=no -o ControlPath=none user@host
 ```
 
 If this fails, stop. The login journal proves public-key access, not which key exchange the client used. Check every client you rely on, including automation. Run the printed `verify-access` command in the new connection, then repeat the identical `apply` command within ten minutes.
@@ -107,7 +107,9 @@ Audit checks SSH configuration, listeners, firewall observations, cached update 
 
 The `quantum` check warns unless the SSH configuration requires `mlkem768x25519-sha256` alone (`ssh_mlkem768_only`). Offering it alongside classical algorithms or sntrup761 still allows clients to skip ML-KEM-768. The audit also sends one unfinished SSH handshake to the configured port and reads what the running daemon offers (`ssh_running`), so a daemon that was never reloaded cannot pass on its files alone; sshd logs that connection. The check separately reports post-quantum SSH host keys (`ssh-mldsa44-ed25519`, OpenSSH 10.6+).
 
-For TLS, the audit sends one unfinished handshake to local TCP listeners on ports 443, 465, 636, 853, 993, 995 and 8443. Services may log it. The audit warns if a service chooses a different parameter set or classical exchange. This tests preference, not whether fallback is disabled. VPSGuard does not change TLS services or assess certificates, user SSH keys, VPNs, QUIC, STARTTLS, CDNs or application encryption.
+For TLS, the audit sends one unfinished handshake to local TCP listeners on ports 443, 465, 636, 853, 993, 995 and 8443, and warns if a service chooses a different parameter set or classical exchange. If the service chooses ML-KEM-768, a second handshake offers everything else instead. Unless the service answers that one with a TLS alert, it still accepts a fallback (`fallback_key_exchange`) and the audit warns; most public HTTPS services will, because older clients need it. Services may log both handshakes. VPSGuard does not change TLS services or assess certificates, user SSH keys, VPNs, QUIC, STARTTLS, CDNs or application encryption.
+
+The `ssh` check warns when the configuration offers any cipher other than AES-256-GCM, or any MAC other than SHA-2 encrypt-then-MAC. That is the set hardening leaves in place: ML-KEM-768 is [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final), AES-256 is the symmetric strength CNSA 2.0 asks for, and nothing on the CIS Ubuntu 24.04 Benchmark lists of weak SSH key exchanges, ciphers or MACs remains. CNSA 2.0 itself requires ML-KEM-1024, which OpenSSH does not offer.
 
 Empty listener output, incomplete SSH authentication settings and ambiguous account records produce `unknown`. Review any partial evidence even when a check could not finish.
 
@@ -116,7 +118,7 @@ Empty listener output, incomplete SSH authentication settings and ambiguous acco
 Applying changes deliberately refuses configurations it cannot safely handle:
 
 - Ubuntu 24.04 with running systemd, Python 3.12+, and installed OpenSSH server, UFW, unattended-upgrades, nftables and iptables tools.
-- SSH must already offer `mlkem768x25519-sha256` ([OpenSSH 9.9+](https://www.openssh.org/pq.html) or a compatible backport), with GSSAPI key exchange disabled. Ubuntu 24.04 alone does not guarantee support. If the algorithm is unavailable, `plan` and `apply` stop before making changes.
+- SSH must already offer `mlkem768x25519-sha256` ([OpenSSH 9.9+](https://www.openssh.org/pq.html) or a compatible backport), with GSSAPI key exchange disabled. The running daemon is asked too, so configuration edits that were never reloaded are refused. Ubuntu 24.04 alone does not guarantee support. If the algorithm is unavailable, `plan` and `apply` stop before making changes.
 - `ssh.service` and the APT daily timers must already be active and enabled. SSH socket activation is not supported; a default Ubuntu installation may need manual migration with console access before hardening.
 - Complex SSH Match/custom Include configurations, active Docker/containerd, custom firewall tables/chains, and incompatible existing UFW rules need manual review.
 - UFW must have IPv6 enabled and initialized IPv4/IPv6 rule files. Existing rules are not reset; standard UFW before/after exceptions remain.

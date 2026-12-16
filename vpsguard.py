@@ -30,10 +30,14 @@ TARGETS = (SSH_MAIN, SSH_DIR, Path('/etc/ufw'), Path('/etc/default/ufw'), APT_DR
 SAFE_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
 TERMINAL = {'confirmed', 'rolled_back'}
 SSH_KEX = 'mlkem768x25519-sha256'
+# A 256-bit AEAD cipher keeps the session at the key exchange's strength and is immune to Terrapin
+# (CVE-2023-48795). With it the MAC is unused; the list only stops CIS-listed weak MACs coming back.
+SSH_CIPHERS = 'aes256-gcm@openssh.com'
+SSH_MACS = 'hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com'
 SSH_TEXT = ('PermitRootLogin no\nPasswordAuthentication no\n'
             'KbdInteractiveAuthentication no\nPubkeyAuthentication yes\n'
             'AuthenticationMethods publickey\n'
-            f'KexAlgorithms {SSH_KEX}\n')
+            f'KexAlgorithms {SSH_KEX}\nCiphers {SSH_CIPHERS}\nMACs {SSH_MACS}\n')
 APT_TEXT = '''APT::Periodic::Enable "1";
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -308,6 +312,8 @@ def preflight(allow):
         if run('systemctl', 'is-active', unit, ok=(0, 3, 4)).returncode == 0:
             raise Refusal(f'{unit} is active. Docker/container networking bypasses UFW; unsupported.')
     ssh = ssh_configuration()
+    # The access test only means something if the running daemon can already negotiate ML-KEM-768.
+    validate_running(0, exact=False)
     allow = sorted(set(allow))
     if not allow or f'tcp:{ssh["port"][0]}' not in allow:
         raise Refusal('The explicit --allow list must include the current SSH TCP port.')
@@ -350,6 +356,7 @@ def preflight(allow):
             'files': files, 'apt_inputs': apt_inputs, 'firewall': firewall,
             'changes': ['SSH: public keys only; disable root and password/keyboard-interactive login',
                         f'SSH: require ML-KEM-768 ({SSH_KEX}) only; incompatible clients will lose access',
+                        'SSH: AES-256-GCM encryption only; SHA-2 encrypt-then-MAC as the only MACs',
                         'UFW: preserve existing rules, add listed ports, deny incoming, allow outgoing, enable IPv4/IPv6',
                         'APT: automatic Ubuntu noble-security updates only; no automatic reboot'],
             'warnings': ['UFW standard before/after rules remain in force, including their exceptions.',
@@ -526,7 +533,8 @@ def validate_effective():
     ssh = _sshd_settings()
     for key, value in (('permitrootlogin', 'no'), ('passwordauthentication', 'no'),
                        ('kbdinteractiveauthentication', 'no'), ('pubkeyauthentication', 'yes'),
-                       ('authenticationmethods', 'publickey'), ('kexalgorithms', SSH_KEX)):
+                       ('authenticationmethods', 'publickey'), ('kexalgorithms', SSH_KEX),
+                       ('ciphers', SSH_CIPHERS), ('macs', SSH_MACS)):
         if ssh.get(key) != [value]:
             raise Refusal(f'Effective SSH setting did not take effect: {key}')
     apt = run('apt-config', 'dump').stdout
@@ -569,7 +577,7 @@ def ssh_kex_offer(address, port):
             if name not in ('ext-info-s', 'kex-strict-s-v00@openssh.com')]
 
 
-def validate_running(wait=10):
+def validate_running(wait=10, exact=True):
     """sshd -T reads files; ask the running daemon what it offers on each listen address."""
     addresses = _sshd_settings().get('listenaddress', [])
     deadline = time.monotonic() + wait
@@ -584,11 +592,13 @@ def validate_running(wait=10):
                 continue  # Nothing listens there (IPv6 disabled, or mid-reload), so nothing to enforce.
             except (OSError, ValueError):
                 offers.append(None)
-        if offers and all(offer == [SSH_KEX] for offer in offers):
+        if offers and all(offer == [SSH_KEX] if exact else offer and SSH_KEX in offer for offer in offers):
             return
         # A reload returns before the new daemon answers; the old one may still reply briefly.
         if time.monotonic() >= deadline:
-            raise Refusal('The running SSH daemon does not offer ML-KEM-768 alone.')
+            raise Refusal('The running SSH daemon does not offer ML-KEM-768 alone.' if exact else
+                          'The running SSH daemon does not offer ML-KEM-768, unlike its files. Review pending '
+                          'SSH changes, reload ssh.service with console access, then re-plan.')
         time.sleep(0.25)
 
 
@@ -810,7 +820,8 @@ def apply_plan(allow, approval, rollback_minutes):
         if not state.get('proof'):
             return {'id': state['id'], 'status': 'awaiting_access', 'changed': False,
                     'next': f'Open a NEW external public-key SSH connection with -o KexAlgorithms={SSH_KEX} '
-                            '-o ControlMaster=no -o ControlPath=none. If it fails, do not proceed. '
+                            f'-o Ciphers={SSH_CIPHERS} -o ControlMaster=no -o ControlPath=none. '
+                            'If it fails, do not proceed. '
                             f'Run: sudo --preserve-env=SSH_CONNECTION /usr/bin/python3 {transaction_path(state["id"]) / "runner.py"} verify-access {state["id"]}'}
         if not 0 <= time.time() - state['proof']['verified_at'] <= 600:
             state.pop('proof')
