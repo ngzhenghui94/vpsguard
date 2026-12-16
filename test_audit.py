@@ -559,7 +559,7 @@ class AuditTests(unittest.TestCase):
             with self.subTest(reply=reply[:8]), self.assertRaises(ValueError):
                 self._probe(reply)
 
-    def _quantum_report(self, kex, key_type, chosen, gssapi="no"):
+    def _quantum_report(self, kex, key_type, chosen, gssapi="no", offer=None):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory, "host_key")
             key.with_name("host_key.pub").write_text(f"{key_type} AAAA root@host\n")
@@ -569,11 +569,15 @@ class AuditTests(unittest.TestCase):
             listeners = [{"protocol": "tcp", "address": "*", "port": 443},
                          {"protocol": "tcp", "address": "*", "port": 3306},
                          {"protocol": "udp", "address": "*", "port": 443}]
+            if offer is not None:
+                settings["port"] = ["22"]
+                listeners.append({"protocol": "tcp", "address": "*", "port": 22})
             with patch.object(audit.platform, "system", return_value="Linux"), \
                     patch.object(audit, "_os_release", return_value={"ID": "ubuntu", "VERSION_ID": "24.04"}), \
                     patch.object(audit, "_run", return_value=(None, "Command is not installed.")), \
                     patch.object(audit, "_ssh", return_value=audit._check("ok", {"settings": settings})), \
                     patch.object(audit, "_listeners", return_value=audit._check("ok", {"listeners": listeners})), \
+                    patch.object(audit, "ssh_kex_offer", side_effect=[offer]), \
                     patch.object(audit, "_tls_key_exchange", side_effect=[chosen]) as probe:
                 report = audit.run_audit()
         probe.assert_called_once_with("127.0.0.1", 443)
@@ -603,6 +607,19 @@ class AuditTests(unittest.TestCase):
         check, warnings = self._quantum_report("mlkem768x25519-sha256", "ssh-mldsa44-ed25519", "MLKEM1024")
         self.assertTrue(check["data"]["tls"][0]["post_quantum"])
         self.assertIn("MLKEM1024 instead of ML-KEM-768", warnings[0])
+
+    def test_running_ssh_daemon_outranks_compliant_files(self):
+        required = "mlkem768x25519-sha256"
+        for offer, expected in (([required], ("ok", True, False, 0)),
+                                ([required, "curve25519-sha256"], ("warning", False, True, 1)),
+                                (ConnectionResetError(), ("unknown", None, False, 0))):
+            with self.subTest(offer=offer):
+                check, warnings = self._quantum_report(required, "ssh-mldsa44-ed25519", "X25519MLKEM768",
+                                                       offer=offer)
+                data = check["data"]
+                self.assertEqual((check["status"], data["ssh_mlkem768_only"], data["ssh_classical_fallback"],
+                                  len(warnings)), expected)
+                self.assertEqual(data["ssh_running"][0]["port"], 22)
 
     def test_missing_ssh_kex_evidence_is_not_compliance(self):
         check, warnings = self._quantum_report("", "ssh-mldsa44-ed25519", "X25519MLKEM768")

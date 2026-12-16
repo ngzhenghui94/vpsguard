@@ -66,7 +66,7 @@ ssh -o KexAlgorithms=mlkem768x25519-sha256 -o ControlMaster=no -o ControlPath=no
 
 If this fails, stop. The login journal proves public-key access, not which key exchange the client used. Check every client you rely on, including automation. Run the printed `verify-access` command in the new connection, then repeat the identical `apply` command within ten minutes.
 
-After changes are applied, use another new key-authenticated SSH connection and run the printed `confirm` command before the rollback deadline (five minutes by default). Until confirmation, a persistent systemd timer is scheduled to restore the saved configuration. Failure to restore is an error, not a guarantee of recovery: keep console access.
+After reloading SSH, VPSGuard asks the running daemon what it offers on each listen address and rolls back unless the answer is ML-KEM-768 alone. Use another new key-authenticated SSH connection and run the printed `confirm` command before the rollback deadline (five minutes by default); it repeats that check, so a confirmed login is one that negotiated ML-KEM-768. Until confirmation, a persistent systemd timer is scheduled to restore the saved configuration. Failure to restore is an error, not a guarantee of recovery: keep console access.
 
 ```sh
 sudo python3 vpsguard.py status
@@ -105,7 +105,7 @@ Publisher indexes are recorded in `profiles.py` and report provenance: [Canonica
 
 Audit checks SSH configuration, listeners, firewall observations, cached update metadata, privileged accounts and local Docker publishing. `ok` means that scoped collection succeeded without a known warning, not that the host is secure. It does not refresh repositories or install packages. Ubuntu `-security` candidate suites are only a partial security hint; Debian candidates are not classified using that heuristic. DNF/DNF5/YUM security advisories and Zypper security patches are cache-only observations. Missing/stale metadata, held or excluded packages, unsupported output and absent advisory coverage remain limitations; zero updates is not proof the host is patched. Container observations describe their local namespace, not the host's firewall or kernel.
 
-The `quantum` check warns unless the SSH configuration requires `mlkem768x25519-sha256` alone (`ssh_mlkem768_only`). Offering it alongside classical algorithms or sntrup761 still allows clients to skip ML-KEM-768. The check separately reports post-quantum SSH host keys (`ssh-mldsa44-ed25519`, OpenSSH 10.6+).
+The `quantum` check warns unless the SSH configuration requires `mlkem768x25519-sha256` alone (`ssh_mlkem768_only`). Offering it alongside classical algorithms or sntrup761 still allows clients to skip ML-KEM-768. The audit also sends one unfinished SSH handshake to the configured port and reads what the running daemon offers (`ssh_running`), so a daemon that was never reloaded cannot pass on its files alone; sshd logs that connection. The check separately reports post-quantum SSH host keys (`ssh-mldsa44-ed25519`, OpenSSH 10.6+).
 
 For TLS, the audit sends one unfinished handshake to local TCP listeners on ports 443, 465, 636, 853, 993, 995 and 8443. Services may log it. The audit warns if a service chooses a different parameter set or classical exchange. This tests preference, not whether fallback is disabled. VPSGuard does not change TLS services or assess certificates, user SSH keys, VPNs, QUIC, STARTTLS, CDNs or application encryption.
 

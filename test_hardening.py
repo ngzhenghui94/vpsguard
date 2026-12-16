@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import tempfile
@@ -212,6 +213,58 @@ class AccessProofTests(unittest.TestCase):
             guard.prove_access(100)
 
 
+class RunningDaemonTests(unittest.TestCase):
+    only = [guard.SSH_KEX]
+
+    @staticmethod
+    def kexinit(names, kind=20, banner=b'SSH-2.0-OpenSSH_10.0\r\n'):
+        payload = bytes([kind]) + bytes(16) + len(names).to_bytes(4, 'big') + names + bytes(40)
+        return banner + (len(payload) + 5).to_bytes(4, 'big') + b'\x04' + payload + bytes(4)
+
+    @staticmethod
+    def offer(reply):
+        client, server = socket.socketpair()
+        with server:
+            server.sendall(reply)
+            server.shutdown(socket.SHUT_WR)
+            with patch.object(guard.socket, 'create_connection', return_value=client):
+                return guard.ssh_kex_offer('127.0.0.1', 22)
+
+    def test_offer_lists_real_key_exchanges_without_protocol_markers(self):
+        names = b'gss-group14-sha256-x,mlkem768x25519-sha256,ext-info-s,kex-strict-s-v00@openssh.com'
+        self.assertEqual(self.offer(self.kexinit(names)), ['gss-group14-sha256-x', guard.SSH_KEX])
+
+    def test_offer_rejects_anything_but_a_complete_ssh2_kexinit(self):
+        good = self.kexinit(b'mlkem768x25519-sha256')
+        for reply in (b'', b'HTTP/1.1 400 Bad Request\r\n\r\n', good[:40], bytes(600),
+                      self.kexinit(b'mlkem768x25519-sha256', kind=21),
+                      self.kexinit(b'mlkem768x25519-sha256', banner=b'SSH-1.5-old\r\n'),
+                      self.kexinit(b'mlkem768\xff')):
+            with self.subTest(reply=reply[:12]), self.assertRaises(ValueError):
+                self.offer(reply)
+
+    def running(self, offers, addresses=('0.0.0.0:22', '[::]:22'), wait=0):
+        with patch.object(guard, '_sshd_settings', return_value={'listenaddress': list(addresses)}), \
+                patch.object(guard, 'ssh_kex_offer', side_effect=offers) as probe, patch.object(guard.time, 'sleep'):
+            guard.validate_running(wait)
+        return [call.args for call in probe.call_args_list]
+
+    def test_every_listen_address_must_offer_only_mlkem768(self):
+        self.assertEqual(self.running([self.only, self.only]), [('127.0.0.1', 22), ('::1', 22)])
+        self.running([self.only, ConnectionRefusedError()])
+        for offers in ([self.only, self.only + ['curve25519-sha256']], [self.only, TimeoutError()],
+                       [self.only, ValueError()], [ConnectionRefusedError(), ConnectionRefusedError()]):
+            with self.subTest(offers=offers), self.assertRaisesRegex(guard.Refusal, 'ML-KEM-768'):
+                self.running(offers)
+        with self.assertRaisesRegex(guard.Refusal, 'ML-KEM-768'):
+            self.running([], addresses=('0.0.0.0:22 rdomain blue',))
+
+    def test_reload_in_progress_is_retried_until_the_new_daemon_answers(self):
+        stale = self.only + ['curve25519-sha256']
+        calls = self.running([stale, ConnectionRefusedError(), self.only], addresses=('203.0.113.5:22',), wait=10)
+        self.assertEqual(calls, [('203.0.113.5', 22)] * 3)
+
+
 class TransactionTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
@@ -235,6 +288,7 @@ class TransactionTests(unittest.TestCase):
         self.restore = self.stack.enter_context(patch.object(guard, 'restore_configuration'))
         self.disarm = self.stack.enter_context(patch.object(guard, 'disarm_rollback'))
         self.stack.enter_context(patch.object(guard, 'validate_effective'))
+        self.stack.enter_context(patch.object(guard, 'validate_running'))
         self.backups = self.stack.enter_context(patch.object(guard, 'validate_backups'))
         self.firewall = self.stack.enter_context(patch.object(guard, 'firewall_state', return_value={}))
         self.prove = self.stack.enter_context(patch.object(guard, 'prove_access', return_value={'uid': 1000, 'server_port': 22}))

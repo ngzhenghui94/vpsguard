@@ -14,6 +14,7 @@ import re
 import secrets
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -542,6 +543,55 @@ def validate_effective():
         raise Refusal('Effective unattended-upgrade origins are not security-only.')
 
 
+def ssh_kex_offer(address, port):
+    """Key exchanges a running SSH daemon offers, read from its unencrypted KEXINIT."""
+    deadline = time.monotonic() + 5
+    reply = b''
+    with socket.create_connection((address, port), timeout=5) as connection:
+        connection.sendall(b'SSH-2.0-vpsguard\r\n')
+        while True:
+            banner, _, packet = reply.partition(b'\n')
+            size = int.from_bytes(packet[22:26], 'big')
+            if len(packet) >= 26:
+                if not banner.startswith(b'SSH-2.0-') or packet[5] != 20 or size > 4096:
+                    raise ValueError('No SSH key exchange offer')
+                if len(packet) >= 26 + size:
+                    break
+            elif len(reply) > 512:
+                raise ValueError('No SSH key exchange offer')
+            connection.settimeout(max(deadline - time.monotonic(), 0.001))
+            chunk = connection.recv(4096)
+            if not chunk:
+                raise ValueError('No SSH key exchange offer')
+            reply += chunk
+    # The server's extension and strict-KEX markers are not key exchanges.
+    return [name for name in packet[26:26 + size].decode('ascii').split(',')
+            if name not in ('ext-info-s', 'kex-strict-s-v00@openssh.com')]
+
+
+def validate_running(wait=10):
+    """sshd -T reads files; ask the running daemon what it offers on each listen address."""
+    addresses = _sshd_settings().get('listenaddress', [])
+    deadline = time.monotonic() + wait
+    while True:
+        offers = []
+        for value in addresses:
+            host, _, port = value.rpartition(':')
+            host = {'0.0.0.0': '127.0.0.1', '[::]': '::1'}.get(host, host.strip('[]'))
+            try:
+                offers.append(ssh_kex_offer(host, int(port)))
+            except ConnectionRefusedError:
+                continue  # Nothing listens there (IPv6 disabled, or mid-reload), so nothing to enforce.
+            except (OSError, ValueError):
+                offers.append(None)
+        if offers and all(offer == [SSH_KEX] for offer in offers):
+            return
+        # A reload returns before the new daemon answers; the old one may still reply briefly.
+        if time.monotonic() >= deadline:
+            raise Refusal('The running SSH daemon does not offer ML-KEM-768 alone.')
+        time.sleep(0.25)
+
+
 def change_configuration(state):
     def apply_command(*args):
         if time.time() >= state['deadline']:
@@ -562,6 +612,7 @@ def change_configuration(state):
         raise Refusal('UFW did not become active.')
     apply_command('systemctl', 'reload', 'ssh.service')
     run('systemctl', 'is-active', '--quiet', 'ssh.service')
+    validate_running()
 
 
 def firewall_snapshot():
@@ -816,6 +867,7 @@ def confirm(identifier):
         if proof['uid'] != state['proof']['uid'] or proof['server_port'] != state['plan']['ssh_port']:
             raise Refusal('Confirm using the same non-root account and SSH port that were verified before apply.')
         validate_effective()
+        validate_running()
         if snapshot() != state['applied_files']:
             raise Refusal('Managed configuration changed since apply; refusing confirmation. Rollback remains armed.')
         if firewall_state(state['plan']['allow']) != state.get('applied_firewall'):

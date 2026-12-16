@@ -11,6 +11,7 @@ import subprocess
 import time
 
 from profiles import select_profile
+from vpsguard import ssh_kex_offer
 
 
 _TIMEOUT = 15
@@ -466,7 +467,8 @@ def _quantum(ssh, listeners):
     algorithms = kex[0].split(",") if len(kex) == 1 else []
     if "" in algorithms:
         algorithms = []
-    safe = [name for name in algorithms if name.startswith(("mlkem", "sntrup761"))]
+    post_quantum = ("mlkem", "sntrup761")
+    safe = [name for name in algorithms if name.startswith(post_quantum)]
     gssapi = settings.get("gssapikeyexchange", ["no"]) != ["no"]
     complete = bool(algorithms) and listeners["status"] == "ok"
     host_keys = []
@@ -479,25 +481,38 @@ def _quantum(ssh, listeners):
         except (OSError, UnicodeError, IndexError):
             complete = False
     accepted = settings.get("hostkeyalgorithms", [""])[0].split(",")
-    tls = []
+    # The files say what sshd will offer after its next reload; the running daemon says what it offers now.
+    offers = [algorithms]
+    running, tls = [], []
     for listener in listeners["data"].get("listeners", []):
-        if listener["protocol"] != "tcp" or listener["port"] not in _TLS_PORTS:
+        ssh_port = str(listener["port"]) in settings.get("port", [])
+        if listener["protocol"] != "tcp" or not (ssh_port or listener["port"] in _TLS_PORTS):
             continue
         address = {"*": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(
             listener["address"], listener["address"])
         if ":" not in address:
             address = address.partition("%")[0]
         try:
-            chosen = _tls_key_exchange(address, listener["port"])
+            found = (ssh_kex_offer if ssh_port else _tls_key_exchange)(address, listener["port"])
         except (OSError, ValueError, IndexError):
-            chosen = None
+            found = None
             complete = False
-        tls.append({"address": listener["address"], "port": listener["port"], "key_exchange": chosen,
-                    "post_quantum": None if chosen is None else "MLKEM" in chosen})
+        entry = {"address": listener["address"], "port": listener["port"]}
+        if ssh_port:
+            offers.append(found)
+            running.append(entry | {"key_exchange_offer": found})
+        else:
+            tls.append(entry | {"key_exchange": found,
+                                "post_quantum": None if found is None else "MLKEM" in found})
+    known = [offer for offer in offers if offer is not None]
+    stray = gssapi or any(offer != ["mlkem768x25519-sha256"] for offer in known)
     return _check("ok" if complete and host_keys else "unknown", {
         "ssh_post_quantum_key_exchange": safe if algorithms else None,
-        "ssh_classical_fallback": gssapi or len(safe) < len(algorithms) if algorithms else None,
-        "ssh_mlkem768_only": not gssapi and algorithms == ["mlkem768x25519-sha256"] if algorithms else None,
+        "ssh_classical_fallback": (gssapi or any(not name.startswith(post_quantum) for offer in known
+                                                 for name in offer)) if algorithms else None,
+        # An unanswered probe is missing evidence, never compliance.
+        "ssh_mlkem768_only": (False if stray else None if None in offers else True) if algorithms else None,
+        "ssh_running": running,
         "ssh_host_key_types": host_keys,
         "ssh_post_quantum_host_key": any(key.startswith("ssh-mldsa") and key in accepted
                                          for key in host_keys) if host_keys else None,
