@@ -28,9 +28,11 @@ APT_DROP = Path('/etc/apt/apt.conf.d/99zz-vpsguard')
 TARGETS = (SSH_MAIN, SSH_DIR, Path('/etc/ufw'), Path('/etc/default/ufw'), APT_DROP)
 SAFE_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
 TERMINAL = {'confirmed', 'rolled_back'}
+SSH_KEX = 'mlkem768x25519-sha256'
 SSH_TEXT = ('PermitRootLogin no\nPasswordAuthentication no\n'
             'KbdInteractiveAuthentication no\nPubkeyAuthentication yes\n'
-            'AuthenticationMethods publickey\n')
+            'AuthenticationMethods publickey\n'
+            f'KexAlgorithms {SSH_KEX}\n')
 APT_TEXT = '''APT::Periodic::Enable "1";
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
@@ -234,6 +236,18 @@ def firewall_inventory(text, prefix):
         raise Refusal('Incomplete firewall inventory: missing COMMIT.')
 
 
+def _sshd_settings():
+    run('sshd', '-t')
+    settings = {}
+    for line in run('sshd', '-T').stdout.splitlines():
+        key, _, value = line.partition(' ')
+        settings.setdefault(key.lower(), []).append(value.strip())
+    # Some distro builds negotiate GSSAPI key exchange outside KexAlgorithms.
+    if settings.get('gssapikeyexchange', ['no']) != ['no']:
+        raise Refusal('Disable GSSAPIKeyExchange before hardening; it permits alternatives to ML-KEM-768.')
+    return settings
+
+
 def ssh_configuration():
     if not trusted(SSH_MAIN) or not trusted(SSH_DIR, directory=True):
         raise Refusal('Standard sshd_config and sshd_config.d directory are required.')
@@ -256,11 +270,10 @@ def ssh_configuration():
                 raise Refusal('SSH Match blocks require manual review and are unsupported.')
             if directive[0].lower() == 'include' and not (path == SSH_MAIN and line.strip() == include):
                 raise Refusal('Custom or nested SSH Includes are unsupported.')
-    run('sshd', '-t')
-    effective = {}
-    for line in run('sshd', '-T').stdout.splitlines():
-        key, _, value = line.partition(' ')
-        effective.setdefault(key, []).append(value)
+    effective = _sshd_settings()
+    kex = effective.get('kexalgorithms', [])
+    if len(kex) != 1 or SSH_KEX not in kex[0].split(','):
+        raise Refusal(f'SSH must already offer {SSH_KEX} (ML-KEM-768) so you can test access before hardening.')
     if len(effective.get('port', [])) != 1:
         raise Refusal('Exactly one SSH port is supported.')
     if effective.get('pubkeyauthentication') != ['yes']:
@@ -335,6 +348,7 @@ def preflight(allow):
             'listeners': listeners, 'ufw_active': ufw_status.startswith('Status: active\n'),
             'files': files, 'apt_inputs': apt_inputs, 'firewall': firewall,
             'changes': ['SSH: public keys only; disable root and password/keyboard-interactive login',
+                        f'SSH: require ML-KEM-768 ({SSH_KEX}) only; incompatible clients will lose access',
                         'UFW: preserve existing rules, add listed ports, deny incoming, allow outgoing, enable IPv4/IPv6',
                         'APT: automatic Ubuntu noble-security updates only; no automatic reboot'],
             'warnings': ['UFW standard before/after rules remain in force, including their exceptions.',
@@ -469,8 +483,8 @@ def prove_access(since):
         status = (process / 'status').read_text()
         if comm == 'sudo':
             sudo_seen = True
-        if comm == 'sshd':
-            pids.append(parent)
+        if comm in ('sshd', 'sshd-session'):
+            pids.append((parent, comm))
         match = re.search(r'^PPid:\s+(\d+)$', status, re.MULTILINE)
         if not match:
             raise Refusal('Cannot establish SSH process ancestry.')
@@ -481,8 +495,8 @@ def prove_access(since):
     if not service_pid.isdecimal() or int(service_pid) not in visited:
         raise Refusal('This SSH session is not descended from the managed ssh.service.')
     expected = f'Accepted publickey for {user} from {connection[0]} port {connection[1]} ssh2:'
-    for pid in pids:
-        output = run('journalctl', '-b', '--no-pager', '-o', 'json', '--since', f'@{since:.6f}', f'_PID={pid}', '_COMM=sshd').stdout
+    for pid, comm in pids:
+        output = run('journalctl', '-b', '--no-pager', '-o', 'json', '--since', f'@{since:.6f}', f'_PID={pid}', f'_COMM={comm}').stdout
         for line in output.splitlines():
             event = json.loads(line)
             message = event.get('MESSAGE', '')
@@ -508,12 +522,11 @@ def verify_access(identifier):
 
 
 def validate_effective():
-    run('sshd', '-t')
-    ssh = dict(line.split(' ', 1) for line in run('sshd', '-T').stdout.splitlines())
+    ssh = _sshd_settings()
     for key, value in (('permitrootlogin', 'no'), ('passwordauthentication', 'no'),
                        ('kbdinteractiveauthentication', 'no'), ('pubkeyauthentication', 'yes'),
-                       ('authenticationmethods', 'publickey')):
-        if ssh.get(key) != value:
+                       ('authenticationmethods', 'publickey'), ('kexalgorithms', SSH_KEX)):
+        if ssh.get(key) != [value]:
             raise Refusal(f'Effective SSH setting did not take effect: {key}')
     apt = run('apt-config', 'dump').stdout
     expected = {'APT::Periodic::Enable': '1', 'APT::Periodic::Update-Package-Lists': '1',
@@ -745,7 +758,9 @@ def apply_plan(allow, approval, rollback_minutes):
             atomic_write(STATE / 'active', identifier + '\n')
         if not state.get('proof'):
             return {'id': state['id'], 'status': 'awaiting_access', 'changed': False,
-                    'next': f'From a NEW external public-key SSH connection, run: sudo --preserve-env=SSH_CONNECTION /usr/bin/python3 {transaction_path(state["id"]) / "runner.py"} verify-access {state["id"]}'}
+                    'next': f'Open a NEW external public-key SSH connection with -o KexAlgorithms={SSH_KEX} '
+                            '-o ControlMaster=no -o ControlPath=none. If it fails, do not proceed. '
+                            f'Run: sudo --preserve-env=SSH_CONNECTION /usr/bin/python3 {transaction_path(state["id"]) / "runner.py"} verify-access {state["id"]}'}
         if not 0 <= time.time() - state['proof']['verified_at'] <= 600:
             state.pop('proof')
             state['created_at'] = time.time()

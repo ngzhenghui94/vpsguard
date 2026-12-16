@@ -150,10 +150,11 @@ class AccessProofTests(unittest.TestCase):
         self.stack.enter_context(patch.object(guard, 'run', side_effect=lambda *args, **kwargs:
                                              success('10\n') if args[0] == 'systemctl' else self.command(*args, **kwargs)))
 
-    @staticmethod
-    def process_text(path):
+    session_comm = 'sshd'
+
+    def process_text(self, path):
         contents = {'/proc/30/comm': 'sudo\n', '/proc/30/status': 'PPid:\t20\n',
-                    '/proc/20/comm': 'sshd\n', '/proc/20/status': 'PPid:\t10\n',
+                    '/proc/20/comm': self.session_comm + '\n', '/proc/20/status': 'PPid:\t10\n',
                     '/proc/10/comm': 'sshd\n', '/proc/10/status': 'PPid:\t1\n'}
         return contents[str(path)]
 
@@ -165,6 +166,14 @@ class AccessProofTests(unittest.TestCase):
         self.command.return_value = success(self.event())
         proof = guard.prove_access(100)
         self.assertEqual((proof['uid'], proof['server_port'], proof['login_at']), (1000, 22, 150))
+
+    def test_split_openssh_session_requires_its_own_journal_event(self):
+        def journal(*args):
+            return success(self.event() if args[-2:] == ('_PID=20', '_COMM=sshd-session') else '')
+
+        self.session_comm = 'sshd-session'
+        self.command.side_effect = journal
+        self.assertEqual(guard.prove_access(100)['login_at'], 150)
 
     def test_password_login_wrong_source_and_stale_log_cannot_prove_access(self):
         events = (self.event('Accepted password for alice from 198.51.100.8 port 54321 ssh2'),
@@ -531,6 +540,31 @@ class StorageTests(unittest.TestCase):
             self.original.write_text(directive)
             with self.subTest(directive=directive), self.assertRaisesRegex(guard.Refusal, 'unsupported'):
                 guard.ssh_configuration()
+
+    def test_preflight_requires_mlkem768_to_be_available_for_access_test(self):
+        auth = 'Port 22\nPubkeyAuthentication yes\nAuthenticationMethods any\n'
+        for extra in ('', 'KexAlgorithms sntrup761x25519-sha512\n',
+                      'KexAlgorithms mlkem768x25519-sha256-other\n',
+                      'KexAlgorithms mlkem768x25519-sha256\nGSSAPIKeyExchange yes\n'):
+            with self.subTest(extra=extra), patch.object(guard, 'run', return_value=success(auth + extra)), \
+                    self.assertRaisesRegex(guard.Refusal, 'ML-KEM-768'):
+                guard.ssh_configuration()
+            self.assertFalse(self.drop.exists())
+        mixed = auth + 'KexAlgorithms curve25519-sha256,mlkem768x25519-sha256\n'
+        with patch.object(guard, 'run', return_value=success(mixed)):
+            self.assertEqual(guard.ssh_configuration()['port'], ['22'])
+
+    def test_apply_writes_only_mlkem768_and_refuses_effective_fallback_before_reload(self):
+        self.state['plan']['allow'] = ['tcp:22']
+        auth = ('PermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n'
+                'PubkeyAuthentication yes\nAuthenticationMethods publickey\n')
+        for extra in ('', 'KexAlgorithms mlkem768x25519-sha256,curve25519-sha256\n',
+                      'KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512\n'):
+            with self.subTest(extra=extra), patch.object(guard, 'run', return_value=success(auth + extra)) as run, \
+                    self.assertRaisesRegex(guard.Refusal, 'kexalgorithms'):
+                guard.change_configuration(self.state)
+            self.assertIn('KexAlgorithms mlkem768x25519-sha256', self.drop.read_text().splitlines())
+            self.assertFalse(any(call.args[0] in ('ufw', 'systemctl') for call in run.call_args_list))
 
     def test_expired_apply_stops_before_more_firewall_changes(self):
         self.state['plan']['allow'] = ['tcp:22', 'tcp:443']

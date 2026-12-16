@@ -58,7 +58,13 @@ Review the entire plan. Only if you approve it, repeat the same port list and re
 sudo python3 vpsguard.py apply --allow tcp:22 --allow tcp:443 --approve DIGEST
 ```
 
-The first `apply` prepares a transaction without changing configuration. Follow its printed command from a **new, independent SSH connection** authenticated with a key as a non-root sudo user. Disable SSH multiplexing (`ssh -o ControlMaster=no -o ControlPath=none user@host`) so an old connection cannot count as new access. Then repeat the identical `apply` command within ten minutes.
+The first `apply` prepares a transaction without changing configuration. **Hardening removes every SSH key exchange except ML-KEM-768 with X25519.** Test a new, independent connection from your workstation as a non-root sudo user with a public key:
+
+```sh
+ssh -o KexAlgorithms=mlkem768x25519-sha256 -o ControlMaster=no -o ControlPath=none user@host
+```
+
+If this fails, stop. The login journal proves public-key access, not which key exchange the client used. Check every client you rely on, including automation. Run the printed `verify-access` command in the new connection, then repeat the identical `apply` command within ten minutes.
 
 After changes are applied, use another new key-authenticated SSH connection and run the printed `confirm` command before the rollback deadline (five minutes by default). Until confirmation, a persistent systemd timer is scheduled to restore the saved configuration. Failure to restore is an error, not a guarantee of recovery: keep console access.
 
@@ -99,7 +105,9 @@ Publisher indexes are recorded in `profiles.py` and report provenance: [Canonica
 
 Audit checks SSH configuration, listeners, firewall observations, cached update metadata, privileged accounts and local Docker publishing. `ok` means that scoped collection succeeded without a known warning, not that the host is secure. It does not refresh repositories or install packages. Ubuntu `-security` candidate suites are only a partial security hint; Debian candidates are not classified using that heuristic. DNF/DNF5/YUM security advisories and Zypper security patches are cache-only observations. Missing/stale metadata, held or excluded packages, unsupported output and absent advisory coverage remain limitations; zero updates is not proof the host is patched. Container observations describe their local namespace, not the host's firewall or kernel.
 
-The `quantum` check reports whether SSH offers post-quantum key exchange (ML-KEM or sntrup761), whether an SSH host key is post-quantum (`ssh-mldsa44-ed25519`, OpenSSH 10.6+), and which key exchange each local TLS service picks when offered ML-KEM. To learn this, the audit sends one unfinished TLS handshake to local TCP listeners on ports 443, 465, 636, 853, 993, 995 and 8443; those services may log it. Classical key exchange is the urgent warning, because traffic recorded today could be decrypted later. `ok` is not proof that the server is quantum-proof: TLS certificates, user SSH keys, VPNs, QUIC, STARTTLS, CDNs and application encryption are not assessed, and clients without post-quantum support still fall back to classical key exchange.
+The `quantum` check warns unless the SSH configuration requires `mlkem768x25519-sha256` alone (`ssh_mlkem768_only`). Offering it alongside classical algorithms or sntrup761 still allows clients to skip ML-KEM-768. The check separately reports post-quantum SSH host keys (`ssh-mldsa44-ed25519`, OpenSSH 10.6+).
+
+For TLS, the audit sends one unfinished handshake to local TCP listeners on ports 443, 465, 636, 853, 993, 995 and 8443. Services may log it. The audit warns if a service chooses a different parameter set or classical exchange. This tests preference, not whether fallback is disabled. VPSGuard does not change TLS services or assess certificates, user SSH keys, VPNs, QUIC, STARTTLS, CDNs or application encryption.
 
 Empty listener output, incomplete SSH authentication settings and ambiguous account records produce `unknown`. Review any partial evidence even when a check could not finish.
 
@@ -108,6 +116,7 @@ Empty listener output, incomplete SSH authentication settings and ambiguous acco
 Applying changes deliberately refuses configurations it cannot safely handle:
 
 - Ubuntu 24.04 with running systemd, Python 3.12+, and installed OpenSSH server, UFW, unattended-upgrades, nftables and iptables tools.
+- SSH must already offer `mlkem768x25519-sha256` ([OpenSSH 9.9+](https://www.openssh.org/pq.html) or a compatible backport), with GSSAPI key exchange disabled. Ubuntu 24.04 alone does not guarantee support. If the algorithm is unavailable, `plan` and `apply` stop before making changes.
 - `ssh.service` and the APT daily timers must already be active and enabled. SSH socket activation is not supported; a default Ubuntu installation may need manual migration with console access before hardening.
 - Complex SSH Match/custom Include configurations, active Docker/containerd, custom firewall tables/chains, and incompatible existing UFW rules need manual review.
 - UFW must have IPv6 enabled and initialized IPv4/IPv6 rule files. Existing rules are not reset; standard UFW before/after exceptions remain.

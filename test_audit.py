@@ -559,11 +559,12 @@ class AuditTests(unittest.TestCase):
             with self.subTest(reply=reply[:8]), self.assertRaises(ValueError):
                 self._probe(reply)
 
-    def _quantum_report(self, kex, key_type, chosen):
+    def _quantum_report(self, kex, key_type, chosen, gssapi="no"):
         with tempfile.TemporaryDirectory() as directory:
             key = Path(directory, "host_key")
             key.with_name("host_key.pub").write_text(f"{key_type} AAAA root@host\n")
-            settings = {"kexalgorithms": [kex], "hostkeyalgorithms": ["ssh-mldsa44-ed25519,ssh-ed25519"],
+            settings = {"kexalgorithms": [kex], "gssapikeyexchange": [gssapi],
+                        "hostkeyalgorithms": ["ssh-mldsa44-ed25519,ssh-ed25519"],
                         "hostkey": [str(key), str(Path(directory, "never_generated"))]}
             listeners = [{"protocol": "tcp", "address": "*", "port": 443},
                          {"protocol": "tcp", "address": "*", "port": 3306},
@@ -580,11 +581,35 @@ class AuditTests(unittest.TestCase):
         return report["checks"]["quantum"], [finding["message"] for finding in report["findings"]
                                              if finding["check"] == "quantum" and finding["severity"] == "warning"]
 
+    def test_quantum_check_requires_mlkem768_without_ssh_fallback(self):
+        required = "mlkem768x25519-sha256"
+        for kex, gssapi, classical in ((required + ",curve25519-sha256", "no", True),
+                                       (required + ",sntrup761x25519-sha512", "no", False),
+                                       ("sntrup761x25519-sha512", "no", False),
+                                       (required, "yes", True)):
+            with self.subTest(kex=kex, gssapi=gssapi):
+                check, warnings = self._quantum_report(kex, "ssh-mldsa44-ed25519", "X25519MLKEM768", gssapi)
+                self.assertEqual(check["status"], "warning")
+                self.assertIn("ML-KEM-768", warnings[0])
+                self.assertIs(check["data"]["ssh_mlkem768_only"], False)
+                self.assertIs(check["data"]["ssh_classical_fallback"], classical)
+
+    def test_quantum_check_distinguishes_tls_parameter_sets(self):
+        for chosen in ("X25519MLKEM768", "SecP256r1MLKEM768", "MLKEM768"):
+            with self.subTest(chosen=chosen):
+                check, warnings = self._quantum_report("mlkem768x25519-sha256", "ssh-mldsa44-ed25519", chosen)
+                self.assertEqual((check["status"], warnings), ("ok", []))
+                self.assertIs(check["data"]["ssh_mlkem768_only"], True)
+        check, warnings = self._quantum_report("mlkem768x25519-sha256", "ssh-mldsa44-ed25519", "MLKEM1024")
+        self.assertTrue(check["data"]["tls"][0]["post_quantum"])
+        self.assertIn("MLKEM1024 instead of ML-KEM-768", warnings[0])
+
+    def test_missing_ssh_kex_evidence_is_not_compliance(self):
+        check, warnings = self._quantum_report("", "ssh-mldsa44-ed25519", "X25519MLKEM768")
+        self.assertEqual((check["status"], warnings), ("unknown", []))
+        self.assertIsNone(check["data"]["ssh_mlkem768_only"])
+
     def test_quantum_check_warns_for_each_classical_part(self):
-        check, warnings = self._quantum_report(
-            "mlkem768x25519-sha256,curve25519-sha256", "ssh-mldsa44-ed25519", "X25519MLKEM768")
-        self.assertEqual((check["status"], warnings), ("ok", []))
-        self.assertTrue(check["data"]["ssh_classical_fallback"])
         check, warnings = self._quantum_report("curve25519-sha256", "ssh-ed25519", "x25519")
         self.assertEqual((check["status"], len(warnings)), ("warning", 3))
 

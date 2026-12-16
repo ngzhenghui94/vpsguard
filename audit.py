@@ -26,12 +26,12 @@ _SSH_KEYS = _SSH_AUTH.keys() | {
     "port", "listenaddress", "authenticationmethods",
     "usepam", "allowusers", "allowgroups", "denyusers",
     "denygroups", "maxauthtries", "x11forwarding", "allowtcpforwarding",
-    "kexalgorithms", "hostkeyalgorithms", "hostkey",
+    "kexalgorithms", "gssapikeyexchange", "hostkeyalgorithms", "hostkey",
 }
 _TLS_PORTS = {443, 465, 636, 853, 993, 995, 8443}
 # IANA TLS supported groups, offered in preference order.
-_TLS_GROUPS = {4588: "X25519MLKEM768", 4587: "SecP256r1MLKEM768", 4589: "SecP384r1MLKEM1024",
-               514: "MLKEM1024", 513: "MLKEM768", 29: "x25519", 23: "secp256r1", 24: "secp384r1"}
+_TLS_GROUPS = {4588: "X25519MLKEM768", 4587: "SecP256r1MLKEM768", 513: "MLKEM768",
+               4589: "SecP384r1MLKEM1024", 514: "MLKEM1024", 29: "x25519", 23: "secp256r1", 24: "secp384r1"}
 
 
 def _run(args):
@@ -462,8 +462,12 @@ def _tls_key_exchange(address, port):
 
 def _quantum(ssh, listeners):
     settings = ssh["data"].get("settings", {})
-    algorithms = [name for name in settings.get("kexalgorithms", [""])[0].split(",") if name]
+    kex = settings.get("kexalgorithms", [])
+    algorithms = kex[0].split(",") if len(kex) == 1 else []
+    if "" in algorithms:
+        algorithms = []
     safe = [name for name in algorithms if name.startswith(("mlkem", "sntrup761"))]
+    gssapi = settings.get("gssapikeyexchange", ["no"]) != ["no"]
     complete = bool(algorithms) and listeners["status"] == "ok"
     host_keys = []
     for path in settings.get("hostkey", []):
@@ -492,7 +496,8 @@ def _quantum(ssh, listeners):
                     "post_quantum": None if chosen is None else "MLKEM" in chosen})
     return _check("ok" if complete and host_keys else "unknown", {
         "ssh_post_quantum_key_exchange": safe if algorithms else None,
-        "ssh_classical_fallback": len(safe) < len(algorithms) if algorithms else None,
+        "ssh_classical_fallback": gssapi or len(safe) < len(algorithms) if algorithms else None,
+        "ssh_mlkem768_only": not gssapi and algorithms == ["mlkem768x25519-sha256"] if algorithms else None,
         "ssh_host_key_types": host_keys,
         "ssh_post_quantum_host_key": any(key.startswith("ssh-mldsa") and key in accepted
                                          for key in host_keys) if host_keys else None,
@@ -548,21 +553,21 @@ def run_audit():
             report["findings"].append({"check": "privileged_accounts", "severity": "warning",
                                        "message": f"Additional UID 0 account: {account['name']}"})
     quantum = checks["quantum"]["data"]
-    if quantum.get("ssh_post_quantum_key_exchange") == []:
+    if quantum.get("ssh_mlkem768_only") is False:
         report["findings"].append({"check": "quantum", "severity": "warning",
-                                   "message": "SSH offers no post-quantum key exchange; recorded sessions "
-                                              "could be decrypted by a future quantum computer."})
+                                   "message": "SSH does not require ML-KEM-768. Only mlkem768x25519-sha256 "
+                                              "should be allowed, with no fallback."})
     if quantum.get("ssh_post_quantum_host_key") is False:
         report["findings"].append({"check": "quantum", "severity": "warning",
                                    "message": "SSH host keys are classical only. Less urgent than key exchange: "
                                               "forging them needs a quantum computer at connection time. "
                                               "OpenSSH 10.6 or later supports ssh-mldsa44-ed25519."})
     for service in quantum.get("tls", []):
-        if service["post_quantum"] is False:
+        chosen = service["key_exchange"]
+        if chosen is not None and not chosen.endswith("MLKEM768"):
             report["findings"].append({"check": "quantum", "severity": "warning",
                                        "message": f"TLS on {service['address']} port {service['port']} chose "
-                                                  f"{service['key_exchange']} although post-quantum key "
-                                                  "exchange was offered."})
+                                                  f"{chosen} instead of ML-KEM-768."})
     for finding in report["findings"]:
         if finding["severity"] == "warning" and checks[finding["check"]]["status"] == "ok":
             checks[finding["check"]]["status"] = "warning"
