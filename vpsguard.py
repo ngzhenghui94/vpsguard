@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Conservative Ubuntu 24.04 hardening with a persistent rollback transaction."""
+"""Conservative Ubuntu, Debian and Oracle Linux hardening with a persistent rollback transaction."""
 import argparse
+import configparser
 import contextlib
 import datetime
 import fcntl
 import hashlib
+import io
 import ipaddress
 import json
 import os
@@ -26,7 +28,22 @@ SSH_MAIN = Path('/etc/ssh/sshd_config')
 SSH_DIR = Path('/etc/ssh/sshd_config.d')
 SSH_DROP = SSH_DIR / '00-vpsguard.conf'
 APT_DROP = Path('/etc/apt/apt.conf.d/99zz-vpsguard')
-TARGETS = (SSH_MAIN, SSH_DIR, Path('/etc/ufw'), Path('/etc/default/ufw'), APT_DROP)
+UFW_DIR = Path('/etc/ufw')
+UFW_DEFAULT = Path('/etc/default/ufw')
+FIREWALLD = Path('/etc/firewalld')
+DNF_CONF = Path('/etc/dnf/dnf.conf')
+DNF_AUTOMATIC = Path('/etc/dnf/automatic.conf')
+# Exact os-release ID and VERSION_ID (major version for Oracle Linux) -> security-only APT source.
+# Debian's security suite name ("stable-security") moves at each release, so match its codename.
+PLATFORMS = {
+    ('ubuntu', '24.04'): ('Allowed-Origins', 'Ubuntu:noble-security'),
+    ('ubuntu', '26.04'): ('Allowed-Origins', 'Ubuntu:resolute-security'),
+    ('debian', '12'): ('Origins-Pattern', 'origin=Debian,codename=bookworm-security,label=Debian-Security'),
+    ('debian', '13'): ('Origins-Pattern', 'origin=Debian,codename=trixie-security,label=Debian-Security'),
+    ('ol', '9'): None,
+    ('ol', '10'): None,
+}
+CRYPTO_INCLUDE = 'Include /etc/crypto-policies/back-ends/opensshserver.config'
 SAFE_PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
 TERMINAL = {'confirmed', 'rolled_back'}
 SSH_KEX = 'mlkem768x25519-sha256'
@@ -43,10 +60,10 @@ APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 #clear Unattended-Upgrade::Allowed-Origins;
 #clear Unattended-Upgrade::Origins-Pattern;
-Unattended-Upgrade::Allowed-Origins { "Ubuntu:noble-security"; };
 Unattended-Upgrade::Automatic-Reboot "false";
 Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
 '''
+DNF_SETTINGS = {'upgrade_type': 'security', 'download_updates': 'yes', 'apply_updates': 'yes', 'reboot': 'never'}
 
 
 class Refusal(Exception):
@@ -83,10 +100,52 @@ def require_platform():
         if '=' in line:
             key, value = line.split('=', 1)
             values[key] = value.strip('"')
-    if values.get('ID') != 'ubuntu' or values.get('VERSION_ID') != '24.04':
-        raise Refusal('Only Ubuntu 24.04 is supported; no changes made.')
+    os_id, version = values.get('ID', ''), values.get('VERSION_ID', '')
+    platform = (os_id, version.split('.')[0] if os_id == 'ol' else version)
+    if platform not in PLATFORMS:
+        raise Refusal('Only Ubuntu 24.04/26.04, Debian 12/13 and Oracle Linux 9/10 are supported; no changes made.')
     if not Path('/run/systemd/system').is_dir():
         raise Refusal('A running systemd system is required.')
+    return platform
+
+
+def is_dnf(platform):
+    return platform[0] == 'ol'
+
+
+def ssh_unit(platform):
+    return 'sshd.service' if is_dnf(platform) else 'ssh.service'
+
+
+def targets(platform):
+    if is_dnf(platform):
+        return (SSH_MAIN, SSH_DIR, FIREWALLD, DNF_AUTOMATIC)
+    return (SSH_MAIN, SSH_DIR, UFW_DIR, UFW_DEFAULT, APT_DROP)
+
+
+def update_inputs(platform):
+    return (DNF_CONF, DNF_AUTOMATIC) if is_dnf(platform) else (APT_DROP.parent, Path('/etc/apt/apt.conf'))
+
+
+def apt_text(platform):
+    key, value = PLATFORMS[tuple(platform)]
+    return APT_TEXT + f'Unattended-Upgrade::{key} {{ "{value}"; }};\n'
+
+
+def dnf_automatic_text(text):
+    """Set the security-only keys and keep the rest; comments go, the backup keeps the original."""
+    config = configparser.ConfigParser(interpolation=None)
+    try:
+        config.read_string(text)
+    except configparser.Error as exc:
+        raise Refusal(f'{DNF_AUTOMATIC} cannot be parsed; fix it manually, then re-plan.') from exc
+    if not config.has_section('commands'):
+        config.add_section('commands')
+    for key, value in DNF_SETTINGS.items():
+        config.set('commands', key, value)
+    output = io.StringIO()
+    config.write(output)
+    return output.getvalue()
 
 
 def trusted(path, directory=False):
@@ -155,10 +214,8 @@ def locked():
         os.close(fd)
 
 
-def snapshot(paths=None):
+def snapshot(paths):
     result = {}
-    if paths is None:
-        paths = TARGETS
     for root in paths:
         root = Path(root)
         exists = root.exists() or root.is_symlink()
@@ -273,7 +330,9 @@ def ssh_configuration():
                 continue
             if directive[0].lower() == 'match':
                 raise Refusal('SSH Match blocks require manual review and are unsupported.')
-            if directive[0].lower() == 'include' and not (path == SSH_MAIN and line.strip() == include):
+            # Oracle Linux pulls its system-wide crypto policy in from a drop-in; 00-vpsguard.conf wins over it.
+            if directive[0].lower() == 'include' and not (path == SSH_MAIN and line.strip() == include) \
+                    and not (path != SSH_MAIN and line.strip() == CRYPTO_INCLUDE):
                 raise Refusal('Custom or nested SSH Includes are unsupported.')
     effective = _sshd_settings()
     kex = effective.get('kexalgorithms', [])
@@ -290,27 +349,42 @@ def ssh_configuration():
 
 def preflight(allow):
     require_root()
-    require_platform()
-    for command in ('iptables', 'ip6tables'):
-        if '(nf_tables)' not in run(command, '--version').stdout:
-            raise Refusal('Only the Ubuntu nftables-backed iptables alternatives are supported.')
-    tools = ('sshd', 'ss', 'ufw', 'systemctl', 'journalctl', 'iptables-save', 'ip6tables-save',
-             'iptables', 'ip6tables', 'nft', 'apt-config', 'unattended-upgrade', 'dpkg-query')
+    platform = require_platform()
+    dnf = is_dnf(platform)
+    unit = ssh_unit(platform)
+    tools = ('sshd', 'ss', 'systemctl', 'journalctl', 'nft')
+    if dnf:
+        tools += ('firewall-cmd', 'rpm', 'dnf-automatic')
+        packages = ('openssh-server', 'firewalld', 'dnf-automatic')
+        units = (unit, 'firewalld.service', 'dnf-automatic.timer')
+    else:
+        tools += ('ufw', 'iptables-save', 'ip6tables-save', 'iptables', 'ip6tables', 'apt-config',
+                  'unattended-upgrade', 'dpkg-query')
+        packages = ('openssh-server', 'ufw', 'unattended-upgrades')
+        units = (unit, 'apt-daily.timer', 'apt-daily-upgrade.timer')
     for command in tools:
         if shutil.which(command, path=SAFE_PATH) is None:
             raise Refusal(f'Prerequisite missing: {command}. Install/configure it manually, then re-plan.')
-    for package in ('openssh-server', 'ufw', 'unattended-upgrades'):
-        if run('dpkg-query', '-W', '-f=${Status}', package).stdout.strip() != 'install ok installed':
+    for package in packages:
+        installed = (run('rpm', '-q', package, ok=(0, 1)).returncode == 0 if dnf else
+                     run('dpkg-query', '-W', '-f=${Status}', package).stdout.strip() == 'install ok installed')
+        if not installed:
             raise Refusal(f'Prerequisite package is not fully installed: {package}')
-    if run('systemctl', 'is-active', 'ssh.socket', ok=(0, 3, 4)).returncode == 0 or run(
-            'systemctl', 'is-enabled', 'ssh.socket', ok=(0, 1, 3, 4)).returncode == 0:
-        raise Refusal('ssh.socket activation is unsupported. Manually migrate to ssh.service with console access, then re-plan.')
-    for unit in ('ssh.service', 'apt-daily.timer', 'apt-daily-upgrade.timer'):
-        run('systemctl', 'is-active', '--quiet', unit)
-        run('systemctl', 'is-enabled', '--quiet', unit)
-    for unit in ('docker.service', 'docker.socket', 'containerd.service'):
-        if run('systemctl', 'is-active', unit, ok=(0, 3, 4)).returncode == 0:
-            raise Refusal(f'{unit} is active. Docker/container networking bypasses UFW; unsupported.')
+    if not dnf:
+        for command in ('iptables', 'ip6tables'):
+            if '(nf_tables)' not in run(command, '--version').stdout:
+                raise Refusal('Only the nftables-backed iptables alternatives are supported.')
+    socket_unit = unit.replace('.service', '.socket')
+    if run('systemctl', 'is-active', socket_unit, ok=(0, 3, 4)).returncode == 0 or run(
+            'systemctl', 'is-enabled', socket_unit, ok=(0, 1, 3, 4)).returncode == 0:
+        raise Refusal(f'{socket_unit} activation is unsupported. Manually migrate to {unit} with console access, then re-plan.')
+    for name in units:
+        if run('systemctl', 'is-active', '--quiet', name, ok=(0, 3, 4)).returncode != 0 or run(
+                'systemctl', 'is-enabled', '--quiet', name, ok=(0, 1, 3, 4)).returncode != 0:
+            raise Refusal(f'{name} must already be active and enabled; enable it manually, then re-plan.')
+    for name in ('docker.service', 'docker.socket', 'containerd.service'):
+        if run('systemctl', 'is-active', name, ok=(0, 3, 4)).returncode == 0:
+            raise Refusal(f'{name} is active. Docker/container networking bypasses the host firewall; unsupported.')
     ssh = ssh_configuration()
     # The access test only means something if the running daemon can already negotiate ML-KEM-768.
     validate_running(0, exact=False)
@@ -321,46 +395,65 @@ def preflight(allow):
     missing = sorted(set(listeners) - set(allow))
     if missing:
         raise Refusal(f'Allow every non-loopback listener explicitly before proceeding: {", ".join(missing)}')
-    firewall = firewall_snapshot()
+    firewall = firewall_snapshot(platform)
     nft = json.loads(run('nft', '-j', 'list', 'ruleset').stdout)
     for entry in nft.get('nftables', []):
         if 'table' in entry:
             table = entry['table']
-            if table.get('family') not in ('ip', 'ip6') or table.get('name') not in ('filter', 'nat', 'mangle', 'raw', 'security'):
-                raise Refusal('Native nftables/custom tables are unsupported; UFW cannot protect them.')
-    for line in run('ufw', 'show', 'added').stdout.splitlines():
-        line = line.strip()
-        if not line or line.startswith('#') or line == "Added user rules (see 'ufw status' for running firewall):":
-            continue
-        match = re.fullmatch(r'ufw allow ([0-9]+)/(tcp|udp)', line)
-        if not match or f'{match[2]}:{int(match[1])}' not in allow:
-            raise Refusal('Existing UFW rule needs manual review: [REDACTED]. No rules are deleted/reset.')
-    ufw_status = run('ufw', 'status').stdout
-    if not (ufw_status.startswith('Status: active\n') or ufw_status.strip() == 'Status: inactive'):
-        raise Refusal('Cannot determine UFW state.')
-    if not re.search(r'^IPV6=yes\s*$', Path('/etc/default/ufw').read_text(), re.MULTILINE):
-        raise Refusal('UFW IPv6 support must already be enabled (IPV6=yes).')
-    apt_files = [p.name for p in APT_DROP.parent.iterdir() if re.fullmatch(r'[A-Za-z0-9_-]+', p.name)]
-    if any(name > APT_DROP.name for name in apt_files):
-        raise Refusal('An APT configuration sorts after 99zz-vpsguard; unsupported precedence.')
-    files = snapshot()
-    for version in ('', '6'):
-        for prefix in ('before', 'after', 'user'):
-            if files.get(f'/etc/ufw/{prefix}{version}.rules', {}).get('kind') != 'file':
-                raise Refusal('All six UFW before/after/user IPv4/IPv6 rules files must exist; initialize UFW manually first.')
-    run('ufw', '--dry-run', 'enable')
-    # Include all APT inputs in the approval digest, without backing up files we never change.
-    apt_inputs = snapshot((APT_DROP.parent, Path('/etc/apt/apt.conf')))
-    plan = {'version': 1, 'allow': allow, 'ssh_port': int(ssh['port'][0]),
-            'listeners': listeners, 'ufw_active': ufw_status.startswith('Status: active\n'),
-            'files': files, 'apt_inputs': apt_inputs, 'firewall': firewall,
+            if dnf:
+                managed = table.get('family') in ('inet', 'ip', 'ip6') and table.get('name') == 'firewalld'
+            else:
+                managed = table.get('family') in ('ip', 'ip6') and table.get('name') in ('filter', 'nat', 'mangle', 'raw', 'security')
+            if not managed:
+                raise Refusal('Native nftables/custom tables are unsupported; the host firewall cannot protect them.')
+    files = snapshot(targets(platform))
+    if dnf:
+        extra = sorted(set(firewall['open']) - set(allow))
+        if extra:
+            raise Refusal(f'firewalld already opens ports missing from --allow: {", ".join(extra)}. '
+                          'Allow them or remove them manually, then re-plan.')
+        if files[str(DNF_AUTOMATIC)].get('kind') != 'file':
+            raise Refusal(f'{DNF_AUTOMATIC} must exist; reinstall dnf-automatic.')
+        dnf_automatic_text(DNF_AUTOMATIC.read_text())
+        run('firewall-cmd', '--check-config')
+        firewall_active = True
+        changes = ['firewalld: preserve the default zone and its rejection of other incoming traffic; add listed ports',
+                   'dnf-automatic: install security updates only; never reboot']
+        warnings = ['firewalld standard policies such as allow-host-ipv6 remain in force.']
+    else:
+        for line in run('ufw', 'show', 'added').stdout.splitlines():
+            line = line.strip()
+            if not line or line.startswith('#') or line == "Added user rules (see 'ufw status' for running firewall):":
+                continue
+            match = re.fullmatch(r'ufw allow ([0-9]+)/(tcp|udp)', line)
+            if not match or f'{match[2]}:{int(match[1])}' not in allow:
+                raise Refusal('Existing UFW rule needs manual review: [REDACTED]. No rules are deleted/reset.')
+        ufw_status = run('ufw', 'status').stdout
+        if not (ufw_status.startswith('Status: active\n') or ufw_status.strip() == 'Status: inactive'):
+            raise Refusal('Cannot determine UFW state.')
+        if not re.search(r'^IPV6=yes\s*$', UFW_DEFAULT.read_text(), re.MULTILINE):
+            raise Refusal('UFW IPv6 support must already be enabled (IPV6=yes).')
+        apt_files = [p.name for p in APT_DROP.parent.iterdir() if re.fullmatch(r'[A-Za-z0-9_-]+', p.name)]
+        if any(name > APT_DROP.name for name in apt_files):
+            raise Refusal('An APT configuration sorts after 99zz-vpsguard; unsupported precedence.')
+        for version in ('', '6'):
+            for prefix in ('before', 'after', 'user'):
+                if files.get(f'{UFW_DIR}/{prefix}{version}.rules', {}).get('kind') != 'file':
+                    raise Refusal('All six UFW before/after/user IPv4/IPv6 rules files must exist; initialize UFW manually first.')
+        run('ufw', '--dry-run', 'enable')
+        firewall_active = ufw_status.startswith('Status: active\n')
+        value = PLATFORMS[platform][1]
+        changes = ['UFW: preserve existing rules, add listed ports, deny incoming, allow outgoing, enable IPv4/IPv6',
+                   f'APT: automatic updates from {value} only; no automatic reboot']
+        warnings = ['UFW standard before/after rules remain in force, including their exceptions.']
+    # Include all update-tool inputs in the approval digest, without backing up files we never change.
+    plan = {'version': 1, 'platform': list(platform), 'allow': allow, 'ssh_port': int(ssh['port'][0]),
+            'listeners': listeners, 'firewall_active': firewall_active,
+            'files': files, 'update_inputs': snapshot(update_inputs(platform)), 'firewall': firewall,
             'changes': ['SSH: public keys only; disable root and password/keyboard-interactive login',
                         f'SSH: require ML-KEM-768 ({SSH_KEX}) only; incompatible clients will lose access',
-                        'SSH: AES-256-GCM encryption only; SHA-2 encrypt-then-MAC as the only MACs',
-                        'UFW: preserve existing rules, add listed ports, deny incoming, allow outgoing, enable IPv4/IPv6',
-                        'APT: automatic Ubuntu noble-security updates only; no automatic reboot'],
-            'warnings': ['UFW standard before/after rules remain in force, including their exceptions.',
-                         'Docker/container-published ports are not protected by this policy.',
+                        'SSH: AES-256-GCM encryption only; SHA-2 encrypt-then-MAC as the only MACs', *changes],
+            'warnings': [*warnings, 'Docker/container-published ports are not protected by this policy.',
                          'No service/configuration edits should be made while rollback is pending.']}
     plan['digest'] = digest(plan)
     return plan
@@ -394,7 +487,7 @@ def load_state(identifier=None):
     if (not isinstance(state, dict) or state.get('id') != identifier or state.get('version') != 1
             or not isinstance(state.get('status'), str) or state['status'] not in statuses
             or not isinstance(state.get('plan'), dict)
-            or type(state['plan'].get('ufw_active')) is not bool):
+            or type(state['plan'].get('firewall_active')) is not bool):
         raise Refusal('Invalid transaction state; use provider console.')
     validate_backup_plan(state['plan'])
     return state
@@ -410,7 +503,7 @@ def backup(plan, identifier):
             if hashlib.sha256(data).hexdigest() != item['sha256']:
                 raise Refusal(f'Configuration changed during backup: {name}; re-plan.')
             atomic_write(directory / 'backup' / hashlib.sha256(name.encode()).hexdigest(), data)
-    if snapshot() != plan['files']:
+    if snapshot(targets(plan['platform'])) != plan['files']:
         raise Refusal('Configuration changed during backup; re-plan.')
     atomic_write(directory / 'runner.py', Path(__file__).read_bytes())
     sync_dir(directory)
@@ -460,7 +553,7 @@ def disarm_rollback(state):
     run('systemctl', 'daemon-reload')
 
 
-def prove_access(since):
+def prove_access(since, unit):
     """Bind a recent sshd public-key journal event to THIS non-root sudo session."""
     require_root()
     user = os.environ.get('SUDO_USER', '')
@@ -499,9 +592,9 @@ def prove_access(since):
         parent = int(match[1])
     if not sudo_seen or not pids:
         raise Refusal('No independent sshd + sudo ancestry found; do not use tmux/screen or a root shell.')
-    service_pid = run('systemctl', 'show', 'ssh.service', '--property=MainPID', '--value').stdout.strip()
+    service_pid = run('systemctl', 'show', unit, '--property=MainPID', '--value').stdout.strip()
     if not service_pid.isdecimal() or int(service_pid) not in visited:
-        raise Refusal('This SSH session is not descended from the managed ssh.service.')
+        raise Refusal(f'This SSH session is not descended from the managed {unit}.')
     expected = f'Accepted publickey for {user} from {connection[0]} port {connection[1]} ssh2:'
     for pid, comm in pids:
         output = run('journalctl', '-b', '--no-pager', '-o', 'json', '--since', f'@{since:.6f}', f'_PID={pid}', f'_COMM={comm}').stdout
@@ -520,7 +613,7 @@ def verify_access(identifier):
         state = load_state(identifier)
         if state['status'] != 'awaiting_access':
             raise Refusal('This transaction is not awaiting access verification.')
-        proof = prove_access(state['created_at'])
+        proof = prove_access(state['created_at'], ssh_unit(state['plan']['platform']))
         if proof['server_port'] != state['plan']['ssh_port']:
             raise Refusal('The verified SSH connection used a different port.')
         state['proof'] = proof
@@ -529,7 +622,7 @@ def verify_access(identifier):
                 'next': 'Re-run the identical apply command within ten minutes.'}
 
 
-def validate_effective():
+def validate_effective(platform):
     ssh = _sshd_settings()
     for key, value in (('permitrootlogin', 'no'), ('passwordauthentication', 'no'),
                        ('kbdinteractiveauthentication', 'no'), ('pubkeyauthentication', 'yes'),
@@ -537,6 +630,16 @@ def validate_effective():
                        ('ciphers', SSH_CIPHERS), ('macs', SSH_MACS)):
         if ssh.get(key) != [value]:
             raise Refusal(f'Effective SSH setting did not take effect: {key}')
+    if is_dnf(platform):
+        config = configparser.ConfigParser(interpolation=None)
+        try:
+            config.read_string(DNF_AUTOMATIC.read_text())
+        except configparser.Error as exc:
+            raise Refusal('Effective dnf-automatic configuration cannot be parsed.') from exc
+        for key, value in DNF_SETTINGS.items():
+            if config.get('commands', key, fallback=None) != value:
+                raise Refusal(f'Effective dnf-automatic setting did not take effect: {key}')
+        return
     apt = run('apt-config', 'dump').stdout
     expected = {'APT::Periodic::Enable': '1', 'APT::Periodic::Update-Package-Lists': '1',
                 'APT::Periodic::Unattended-Upgrade': '1',
@@ -545,9 +648,10 @@ def validate_effective():
     for key, value in expected.items():
         if f'{key} "{value}";' not in apt.splitlines():
             raise Refusal(f'Effective APT setting did not take effect: {key}')
-    origins = [line for line in apt.splitlines() if line.startswith('Unattended-Upgrade::Allowed-Origins::')]
-    patterns = [line for line in apt.splitlines() if line.startswith('Unattended-Upgrade::Origins-Pattern::')]
-    if origins != ['Unattended-Upgrade::Allowed-Origins:: "Ubuntu:noble-security";'] or patterns:
+    key, value = PLATFORMS[tuple(platform)]
+    sources = [line for line in apt.splitlines() if line.startswith(('Unattended-Upgrade::Allowed-Origins::',
+                                                                      'Unattended-Upgrade::Origins-Pattern::'))]
+    if sources != [f'Unattended-Upgrade::{key}:: "{value}";']:
         raise Refusal('Effective unattended-upgrade origins are not security-only.')
 
 
@@ -598,7 +702,7 @@ def validate_running(wait=10, exact=True):
         if time.monotonic() >= deadline:
             raise Refusal('The running SSH daemon does not offer ML-KEM-768 alone.' if exact else
                           'The running SSH daemon does not offer ML-KEM-768, unlike its files. Review pending '
-                          'SSH changes, reload ssh.service with console access, then re-plan.')
+                          'SSH changes, reload the SSH service with console access, then re-plan.')
         time.sleep(0.25)
 
 
@@ -608,24 +712,105 @@ def change_configuration(state):
             raise Refusal('Rollback deadline elapsed during apply.')
         run(*args)
 
+    plan = state['plan']
+    platform = plan['platform']
     atomic_write(SSH_DROP, SSH_TEXT, 0o644)
-    atomic_write(APT_DROP, APT_TEXT, 0o644)
-    validate_effective()
+    if is_dnf(platform):
+        atomic_write(DNF_AUTOMATIC, dnf_automatic_text(DNF_AUTOMATIC.read_text()),
+                     plan['files'][str(DNF_AUTOMATIC)]['mode'])
+    else:
+        atomic_write(APT_DROP, apt_text(platform), 0o644)
+    validate_effective(platform)
     # Add all service rules before changing policy or enabling the firewall; never reset it.
-    for item in state['plan']['allow']:
-        protocol, port = item.split(':')
-        apply_command('ufw', 'allow', f'{port}/{protocol}')
-    apply_command('ufw', 'default', 'deny', 'incoming')
-    apply_command('ufw', 'default', 'allow', 'outgoing')
-    apply_command('ufw', '--force', 'enable')
-    if not run('ufw', 'status').stdout.startswith('Status: active\n'):
-        raise Refusal('UFW did not become active.')
-    apply_command('systemctl', 'reload', 'ssh.service')
-    run('systemctl', 'is-active', '--quiet', 'ssh.service')
+    if is_dnf(platform):
+        zone = plan['firewall']['zone']
+        for item in plan['allow']:
+            if item not in plan['firewall']['open']:
+                protocol, port = item.split(':')
+                apply_command('firewall-cmd', '--permanent', f'--zone={zone}', f'--add-port={port}/{protocol}')
+        apply_command('firewall-cmd', '--reload')
+    else:
+        for item in plan['allow']:
+            protocol, port = item.split(':')
+            apply_command('ufw', 'allow', f'{port}/{protocol}')
+        apply_command('ufw', 'default', 'deny', 'incoming')
+        apply_command('ufw', 'default', 'allow', 'outgoing')
+        apply_command('ufw', '--force', 'enable')
+        if not run('ufw', 'status').stdout.startswith('Status: active\n'):
+            raise Refusal('UFW did not become active.')
+    apply_command('systemctl', 'reload', ssh_unit(platform))
+    run('systemctl', 'is-active', '--quiet', ssh_unit(platform))
     validate_running()
 
 
-def firewall_snapshot():
+def firewalld_fields(text):
+    """Parse firewall-cmd --list-all/--info-service; the first line names the zone or service."""
+    fields = {}
+    for line in text.splitlines()[1:]:
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('rule '):
+            fields.setdefault('rules', []).append(line)
+            continue
+        key, separator, value = line.partition(':')
+        if not separator:
+            raise Refusal('Unrecognized firewalld output: [REDACTED].')
+        fields[key] = value.split()
+    return fields
+
+
+def firewalld_open(fields):
+    """Ports a zone opens, with services expanded; anything subtler needs manual review."""
+    ports = list(fields.get('ports', []))
+    for service in fields.get('services', []):
+        if not re.fullmatch(r'[A-Za-z0-9_.+-]{1,64}', service):
+            raise Refusal('Unrecognized firewalld service name: [REDACTED].')
+        info = firewalld_fields(run('firewall-cmd', f'--info-service={service}').stdout)
+        if any(info.get(key) for key in ('protocols', 'source-ports', 'modules', 'includes', 'helpers')):
+            raise Refusal(f'firewalld service {service} needs manual review: it opens more than plain ports.')
+        ports += info.get('ports', [])
+    result = set()
+    for port in ports:
+        match = re.fullmatch(r'([0-9]{1,5})/(tcp|udp)', port)
+        if not match or not 1 <= int(match[1]) <= 65535:
+            raise Refusal('firewalld port ranges and non-TCP/UDP protocols need manual review.')
+        result.add(f'{match[2]}:{int(match[1])}')
+    return sorted(result)
+
+
+def firewalld_snapshot():
+    if run('firewall-cmd', '--state', ok=(0, 252)).stdout.strip() != 'running':
+        raise Refusal('firewalld is not running.')
+    zone = run('firewall-cmd', '--get-default-zone').stdout.strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,17}', zone):
+        raise Refusal('Unrecognized firewalld default zone.')
+    runtime = run('firewall-cmd', f'--zone={zone}', '--list-all').stdout
+    permanent = run('firewall-cmd', '--permanent', f'--zone={zone}', '--list-all').stdout
+    fields = firewalld_fields(runtime)
+    # A reload replaces runtime with permanent rules, so they must already agree. NetworkManager binds
+    # interfaces at runtime only.
+    if ({k: v for k, v in fields.items() if k != 'interfaces'}
+            != {k: v for k, v in firewalld_fields(permanent).items() if k != 'interfaces'}):
+        raise Refusal('firewalld runtime rules differ from permanent rules; reconcile them manually, then re-plan.')
+    if fields.get('target') not in (['default'], ['%%REJECT%%'], ['DROP']):
+        raise Refusal('The firewalld default zone must reject or drop unlisted incoming traffic.')
+    if fields.get('masquerade', ['no']) != ['no'] or any(
+            fields.get(key) for key in ('protocols', 'source-ports', 'forward-ports', 'rules')):
+        raise Refusal('firewalld rich rules, forwarding, masquerading and protocol rules need manual review.')
+    zones = run('firewall-cmd', '--get-active-zones').stdout.splitlines()
+    if any(line.split()[0] != zone for line in zones if line.strip() and not line[0].isspace()):
+        raise Refusal('Interfaces or sources bound to other firewalld zones need manual review.')
+    policies = run('firewall-cmd', '--get-active-policies').stdout.splitlines()
+    if any(line.split()[0] != 'allow-host-ipv6' for line in policies if line.strip() and not line[0].isspace()):
+        raise Refusal('Custom firewalld policies need manual review.')
+    return {'zone': zone, 'runtime': runtime.splitlines(), 'permanent': permanent.splitlines(),
+            'active_zones': zones, 'policies': policies, 'open': firewalld_open(fields)}
+
+
+def firewall_snapshot(platform):
+    if is_dnf(platform):
+        return firewalld_snapshot()
     result = {}
     for command, prefix in FIREWALL_PREFIXES.items():
         saved = run(command)
@@ -638,11 +823,17 @@ def firewall_snapshot():
     return result
 
 
-def firewall_state(allow):
+def firewall_state(plan):
     """Check both live families and retain counter-independent rules for confirmation."""
+    allow = plan['allow']
+    if is_dnf(plan['platform']):
+        result = firewall_snapshot(plan['platform'])
+        if set(result['open']) != set(allow):
+            raise Refusal('Live firewalld ports differ from the approved services.')
+        return result
     if not run('ufw', 'status').stdout.startswith('Status: active\n'):
         raise Refusal('UFW is not active; rollback remains armed.')
-    result = firewall_snapshot()
+    result = firewall_snapshot(plan['platform'])
     for command, lines in result.items():
         prefix = FIREWALL_PREFIXES[command]
         before = prefix + 'before-input'
@@ -670,21 +861,23 @@ def firewall_state(allow):
 
 
 def validate_backup_plan(plan):
-    if (not isinstance(plan, dict) or type(plan.get('ufw_active')) is not bool
+    if (not isinstance(plan, dict) or type(plan.get('firewall_active')) is not bool
             or not isinstance(plan.get('firewall'), dict)
+            or not isinstance(plan.get('platform'), list) or tuple(plan['platform']) not in PLATFORMS
             or plan.get('digest') != digest({key: value for key, value in plan.items() if key != 'digest'})):
         raise Refusal('Corrupt backup plan; use provider console.')
+    roots = targets(plan['platform'])
     files = plan.get('files')
-    if not isinstance(files, dict) or any(str(root) not in files for root in TARGETS):
+    if not isinstance(files, dict) or any(str(root) not in files for root in roots):
         raise Refusal('Incomplete backup manifest; use provider console.')
     for name, item in files.items():
         path = Path(name)
         if (not path.is_absolute() or '..' in path.parts or str(path) != name
-                or not any(path == root or root in path.parents for root in TARGETS)
+                or not any(path == root or root in path.parents for root in roots)
                 or not isinstance(item, dict) or item.get('kind') not in ('absent', 'file', 'directory')):
             raise Refusal('Invalid backup manifest; use provider console.')
         if item['kind'] == 'absent':
-            if path not in TARGETS:
+            if path not in roots:
                 raise Refusal('Invalid absent backup entry; use provider console.')
             continue
         if any(type(item.get(key)) is not int or item[key] < 0 for key in ('mode', 'uid', 'gid')):
@@ -694,7 +887,7 @@ def validate_backup_plan(plan):
         if item['kind'] == 'file' and (not isinstance(item.get('sha256'), str)
                                       or not re.fullmatch(r'[0-9a-f]{64}', item['sha256'])):
             raise Refusal('Invalid backup digest; use provider console.')
-        if path not in TARGETS and files.get(str(path.parent), {}).get('kind') != 'directory':
+        if path not in roots and files.get(str(path.parent), {}).get('kind') != 'directory':
             raise Refusal('Incomplete backup directory manifest; use provider console.')
 
 
@@ -725,8 +918,9 @@ def validate_backups(state):
 def restore_configuration(state):
     data = validate_backups(state)
     files = state['plan']['files']
+    platform = state['plan']['platform']
     # Validate every current target before changing anything; never follow a newly introduced link.
-    current = snapshot()
+    current = snapshot(targets(platform))
     for name in sorted(current, key=lambda value: (len(Path(value).parts), value), reverse=True):
         if name not in files or files[name]['kind'] == 'absent':
             path = Path(name)
@@ -752,21 +946,26 @@ def restore_configuration(state):
             os.close(fd)
         sync_dir(path.parent)
     run('sshd', '-t')
-    run('ufw', '--dry-run', 'enable' if state['plan']['ufw_active'] else 'disable')
-    if state['plan']['ufw_active']:
-        run('ufw', '--force', 'enable')
-        run('ufw', 'reload')
+    if is_dnf(platform):
+        run('firewall-cmd', '--check-config')
+        run('firewall-cmd', '--reload')
     else:
-        run('ufw', '--force', 'disable')
-    run('systemctl', 'reload', 'ssh.service')
-    run('systemctl', 'is-active', '--quiet', 'ssh.service')
-    status = run('ufw', 'status').stdout
-    active = status.startswith('Status: active\n')
-    if (active if state['plan']['ufw_active'] else status.strip() == 'Status: inactive') is not True:
-        raise Refusal('Restored UFW state could not be verified.')
-    if snapshot() != files:
+        run('ufw', '--dry-run', 'enable' if state['plan']['firewall_active'] else 'disable')
+        if state['plan']['firewall_active']:
+            run('ufw', '--force', 'enable')
+            run('ufw', 'reload')
+        else:
+            run('ufw', '--force', 'disable')
+    run('systemctl', 'reload', ssh_unit(platform))
+    run('systemctl', 'is-active', '--quiet', ssh_unit(platform))
+    if not is_dnf(platform):
+        status = run('ufw', 'status').stdout
+        active = status.startswith('Status: active\n')
+        if (active if state['plan']['firewall_active'] else status.strip() == 'Status: inactive') is not True:
+            raise Refusal('Restored UFW state could not be verified.')
+    if snapshot(targets(platform)) != files:
         raise Refusal('Restored configuration differs from its backup; use provider console.')
-    if firewall_snapshot() != state['plan'].get('firewall'):
+    if firewall_snapshot(platform) != state['plan'].get('firewall'):
         raise Refusal('Restored live firewall differs from its backup; use provider console.')
 
 
@@ -829,15 +1028,16 @@ def apply_plan(allow, approval, rollback_minutes):
             save_state(state)
             raise Refusal('Access proof expired. Open a new SSH connection and run verify-access again.')
         validate_backups(state)
-        if snapshot() != plan['files']:
+        platform = plan['platform']
+        if snapshot(targets(platform)) != plan['files']:
             raise Refusal('Configuration changed since preflight; re-plan before applying.')
         state['deadline'] = time.time() + rollback_minutes * 60
         state['status'] = 'arming'
         save_state(state)
         try:
             arm_rollback(state)
-            if (snapshot() != plan['files'] or firewall_snapshot() != plan['firewall']
-                    or snapshot((APT_DROP.parent, Path('/etc/apt/apt.conf'))) != plan['apt_inputs']
+            if (snapshot(targets(platform)) != plan['files'] or firewall_snapshot(platform) != plan['firewall']
+                    or snapshot(update_inputs(platform)) != plan['update_inputs']
                     or exposed_ports(run('ss', '-H', '-lntu').stdout) != plan['listeners']):
                 raise Refusal('Configuration, firewall or listeners changed while arming; re-plan.')
             now = time.time()
@@ -853,8 +1053,8 @@ def apply_plan(allow, approval, rollback_minutes):
             save_state(state)
             change_configuration(state)
             state['changed_at'] = time.time()
-            state['applied_files'] = snapshot()
-            state['applied_firewall'] = firewall_state(plan['allow'])
+            state['applied_files'] = snapshot(targets(platform))
+            state['applied_firewall'] = firewall_state(plan)
             if time.time() >= state['deadline']:
                 raise Refusal('Rollback deadline elapsed during apply.')
             state['status'] = 'applied'
@@ -874,14 +1074,14 @@ def confirm(identifier):
         if time.time() >= state['deadline']:
             rollback_locked(state)
             raise Refusal('The confirmation deadline elapsed; rollback completed.')
-        proof = prove_access(state['changed_at'])
+        proof = prove_access(state['changed_at'], ssh_unit(state['plan']['platform']))
         if proof['uid'] != state['proof']['uid'] or proof['server_port'] != state['plan']['ssh_port']:
             raise Refusal('Confirm using the same non-root account and SSH port that were verified before apply.')
-        validate_effective()
+        validate_effective(state['plan']['platform'])
         validate_running()
-        if snapshot() != state['applied_files']:
+        if snapshot(targets(state['plan']['platform'])) != state['applied_files']:
             raise Refusal('Managed configuration changed since apply; refusing confirmation. Rollback remains armed.')
-        if firewall_state(state['plan']['allow']) != state.get('applied_firewall'):
+        if firewall_state(state['plan']) != state.get('applied_firewall'):
             raise Refusal('Live firewall changed since apply; refusing confirmation. Rollback remains armed.')
         if time.time() >= state['deadline']:
             rollback_locked(state)
@@ -897,7 +1097,7 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__, epilog='No command means audit. Keep provider-console access. Plan is read-only; apply requires exact digest approval and a fresh independent key+sudo SSH proof. No packages are installed.')
     sub = result.add_subparsers(dest='command')
     sub.add_parser('audit', help='Read-only host observations, returned as JSON')
-    scan = sub.add_parser('scan', help='Evaluate local Ubuntu package vulnerabilities with OpenSCAP')
+    scan = sub.add_parser('scan', help='Evaluate local package vulnerabilities with OpenSCAP')
     scan.add_argument('--output', required=True, metavar='DIR', help='New private directory for scan evidence and reports')
     for name in ('plan', 'apply'):
         command = sub.add_parser(name, help='Inspect and print a read-only plan' if name == 'plan' else 'Prepare/resume an explicitly approved transaction')

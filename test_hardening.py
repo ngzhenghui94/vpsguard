@@ -21,6 +21,10 @@ def success(stdout=''):
     return SimpleNamespace(returncode=0, stdout=stdout, stderr='')
 
 
+UBUNTU = ['ubuntu', '24.04']
+ORACLE = ['ol', '10']
+
+
 class CommandSafetyTests(unittest.TestCase):
     def test_command_failures_never_echo_arguments_or_output(self):
         payload = 'private-command-fixture'
@@ -50,13 +54,13 @@ class FirewallRuntimeTests(unittest.TestCase):
     def test_both_families_are_checked_and_counters_do_not_cause_drift(self):
         with patch.object(guard, 'run', side_effect=[
                 success('Status: active\n'), success(self.rules), success(self.rules6)]) as command:
-            before = guard.firewall_state(['tcp:22'])
+            before = guard.firewall_state({'platform': UBUNTU, 'allow': ['tcp:22']})
         self.assertEqual([call.args[0] for call in command.call_args_list],
                          ['ufw', 'iptables-save', 'ip6tables-save'])
         with patch.object(guard, 'run', side_effect=[
                 success('Status: active\n'), success(self.rules.replace('[0:0]', '[40:2000]')),
                 success(self.rules6)]):
-            self.assertEqual(guard.firewall_state(['tcp:22']), before)
+            self.assertEqual(guard.firewall_state({'platform': UBUNTU, 'allow': ['tcp:22']}), before)
 
     def test_active_ufw_cannot_hide_missing_ipv6_rule_policy_or_hook(self):
         invalid = [self.rules, self.rules6.replace(':INPUT DROP', ':INPUT ACCEPT'),
@@ -67,7 +71,121 @@ class FirewallRuntimeTests(unittest.TestCase):
         for rules in invalid:
             with self.subTest(rules=rules), patch.object(guard, 'run', side_effect=[
                     success('Status: active\n'), success(self.rules), success(rules)]), self.assertRaises(guard.Refusal):
-                guard.firewall_state(['tcp:22'])
+                guard.firewall_state({'platform': UBUNTU, 'allow': ['tcp:22']})
+
+
+class PlatformTests(unittest.TestCase):
+    def platform(self, release):
+        with patch.object(Path, 'read_text', return_value=release), patch.object(Path, 'is_dir', return_value=True):
+            return guard.require_platform()
+
+    def test_exact_supported_releases_and_oracle_major_version(self):
+        for release, expected in (('ID=ubuntu\nVERSION_ID="24.04"\n', ('ubuntu', '24.04')),
+                                  ('ID=ubuntu\nVERSION_ID="26.04"\n', ('ubuntu', '26.04')),
+                                  ('ID=debian\nVERSION_ID="13"\n', ('debian', '13')),
+                                  ('ID="ol"\nVERSION_ID="9.5"\n', ('ol', '9'))):
+            with self.subTest(release=release):
+                self.assertEqual(self.platform(release), expected)
+        for release in ('ID=ubuntu\nVERSION_ID="22.04"\n', 'ID=debian\nVERSION_ID="12.1"\n',
+                        'ID="rhel"\nVERSION_ID="9.5"\n', 'ID="ol"\nVERSION_ID="8.10"\n',
+                        'ID=linuxmint\nID_LIKE=ubuntu\nVERSION_ID="24.04"\n'):
+            with self.subTest(release=release), self.assertRaisesRegex(guard.Refusal, 'supported'):
+                self.platform(release)
+
+    @staticmethod
+    def effective_ssh():
+        return {key.lower(): [value] for key, value in (line.split(' ', 1) for line in guard.SSH_TEXT.splitlines())}
+
+    def test_debian_updates_must_come_from_its_own_security_suite_only(self):
+        dump = ('APT::Periodic::Enable "1";\nAPT::Periodic::Update-Package-Lists "1";\n'
+                'APT::Periodic::Unattended-Upgrade "1";\nUnattended-Upgrade::Automatic-Reboot "false";\n'
+                'Unattended-Upgrade::Automatic-Reboot-WithUsers "false";\nUnattended-Upgrade::Origins-Pattern "";\n')
+        good = 'Unattended-Upgrade::Origins-Pattern:: "origin=Debian,codename=trixie-security,label=Debian-Security";\n'
+        with patch.object(guard, '_sshd_settings', return_value=self.effective_ssh()):
+            with patch.object(guard, 'run', return_value=success(dump + good)):
+                guard.validate_effective(['debian', '13'])
+            for extra in ('', good + 'Unattended-Upgrade::Origins-Pattern:: "origin=Debian,codename=trixie";\n',
+                          'Unattended-Upgrade::Allowed-Origins:: "Ubuntu:noble-security";\n'):
+                with self.subTest(extra=extra), patch.object(guard, 'run', return_value=success(dump + extra)), \
+                        self.assertRaisesRegex(guard.Refusal, 'security-only'):
+                    guard.validate_effective(['debian', '13'])
+
+    def test_dnf_automatic_installs_security_updates_only_and_keeps_other_settings(self):
+        text = guard.dnf_automatic_text('[commands]\nupgrade_type = default\napply_updates = no\n'
+                                        '[emitters]\nemit_via = motd\n')
+        self.assertIn('upgrade_type = security', text)
+        self.assertIn('apply_updates = yes', text)
+        self.assertIn('reboot = never', text)
+        self.assertIn('emit_via = motd', text)
+        with self.assertRaisesRegex(guard.Refusal, 'parsed'):
+            guard.dnf_automatic_text('[commands]\napply_updates = no\napply_updates = yes\n')
+        with patch.object(guard, '_sshd_settings', return_value=self.effective_ssh()), \
+                patch.object(Path, 'read_text', return_value=text):
+            guard.validate_effective(ORACLE)
+        with patch.object(guard, '_sshd_settings', return_value=self.effective_ssh()), \
+                patch.object(Path, 'read_text', return_value=text.replace('= security', '= default')), \
+                self.assertRaisesRegex(guard.Refusal, 'upgrade_type'):
+            guard.validate_effective(ORACLE)
+
+
+class FirewalldTests(unittest.TestCase):
+    """Oracle Linux's default zone: SSH, Cockpit and DHCPv6 client open; everything else rejected."""
+    zone = ('target: default\nicmp-block-inversion: no\ninterfaces: {interfaces}\nsources: \n'
+            'services: cockpit dhcpv6-client ssh\nports: {ports}\nprotocols: \nforward: yes\nmasquerade: no\n'
+            'forward-ports: \nsource-ports: \nicmp-blocks: \nrich rules: \n')
+    services = {'ssh': 'ports: 22/tcp\nprotocols: \nsource-ports: \nmodules: \ndestination: \nincludes: \nhelpers: \n',
+                'cockpit': 'ports: 9090/tcp\nprotocols: \n',
+                'dhcpv6-client': 'ports: 546/udp\ndestination: ipv6:fe80::/64\n'}
+
+    def firewall(self, runtime=None, permanent=None, zones='public (default)\n  interfaces: eth0\n',
+                 policies='allow-host-ipv6\n  ingress-zones: ANY\n  egress-zones: HOST\n', services=None):
+        runtime = runtime or 'public (active)\n' + self.zone.format(interfaces='eth0', ports='')
+        permanent = permanent or 'public\n' + self.zone.format(interfaces='', ports='')
+        services = services or self.services
+        outputs = {('--state',): 'running\n', ('--get-default-zone',): 'public\n',
+                   ('--zone=public', '--list-all'): runtime, ('--permanent', '--zone=public', '--list-all'): permanent,
+                   ('--get-active-zones',): zones, ('--get-active-policies',): policies}
+        outputs.update({(f'--info-service={name}',): name + '\n' + text for name, text in services.items()})
+
+        def command(*args, **kwargs):
+            self.assertEqual(args[0], 'firewall-cmd')
+            return success(outputs[args[1:]])
+        return patch.object(guard, 'run', side_effect=command)
+
+    def test_default_zone_services_expand_to_the_ports_they_open(self):
+        with self.firewall():
+            snapshot = guard.firewall_snapshot(ORACLE)
+        self.assertEqual(snapshot['zone'], 'public')
+        self.assertEqual(snapshot['open'], ['tcp:22', 'tcp:9090', 'udp:546'])
+
+    def test_rules_firewalld_cannot_express_as_plain_ports_need_manual_review(self):
+        runtime = 'public (active)\n' + self.zone.format(interfaces='eth0', ports='')
+        permanent = 'public\n' + self.zone.format(interfaces='', ports='')
+        cases = (
+            dict(runtime=runtime + '\trule family="ipv4" source address="198.51.100.0/24" accept\n',
+                 permanent=permanent + '\trule family="ipv4" source address="198.51.100.0/24" accept\n'),
+            dict(runtime=runtime.replace('target: default', 'target: ACCEPT'),
+                 permanent=permanent.replace('target: default', 'target: ACCEPT')),
+            dict(runtime=runtime.replace('ports: \n', 'ports: 8080/tcp\n', 1)),
+            dict(runtime=runtime.replace('masquerade: no', 'masquerade: yes'),
+                 permanent=permanent.replace('masquerade: no', 'masquerade: yes')),
+            dict(runtime=runtime.replace('ports: \n', 'ports: 6000-6010/tcp\n', 1),
+                 permanent=permanent.replace('ports: \n', 'ports: 6000-6010/tcp\n', 1)),
+            dict(zones='public (default)\n  interfaces: eth0\ntrusted\n  sources: 198.51.100.8\n'),
+            dict(policies='allow-host-ipv6\n  ingress-zones: ANY\nopen-all\n  ingress-zones: ANY\n'),
+            dict(services=dict(self.services, ssh='ports: 22/tcp\nprotocols: gre\n')),
+        )
+        for case in cases:
+            with self.subTest(case=case), self.firewall(**case), self.assertRaises(guard.Refusal):
+                guard.firewall_snapshot(ORACLE)
+
+    def test_live_ports_must_match_the_approved_services(self):
+        with self.firewall():
+            self.assertEqual(guard.firewall_state({'platform': ORACLE, 'allow': ['tcp:22', 'tcp:9090', 'udp:546']})['zone'],
+                             'public')
+        for allow in (['tcp:22'], ['tcp:22', 'tcp:443', 'tcp:9090', 'udp:546']):
+            with self.subTest(allow=allow), self.firewall(), self.assertRaisesRegex(guard.Refusal, 'differ'):
+                guard.firewall_state({'platform': ORACLE, 'allow': allow})
 
 
 class PolicyTests(unittest.TestCase):
@@ -123,11 +241,15 @@ class PolicyTests(unittest.TestCase):
                 guard.trusted(Path('/safe/file'))
 
     def test_automatic_updates_are_security_only_without_reboot(self):
-        self.assertIn('#clear Unattended-Upgrade::Origins-Pattern;', guard.APT_TEXT)
-        self.assertIn('"Ubuntu:noble-security"', guard.APT_TEXT)
-        self.assertNotIn('"Ubuntu:noble-updates"', guard.APT_TEXT)
-        self.assertIn('Automatic-Reboot "false"', guard.APT_TEXT)
-        self.assertIn('Automatic-Reboot-WithUsers "false"', guard.APT_TEXT)
+        text = guard.apt_text(UBUNTU)
+        self.assertIn('#clear Unattended-Upgrade::Origins-Pattern;', text)
+        self.assertIn('Allowed-Origins { "Ubuntu:noble-security"; };', text)
+        self.assertNotIn('"Ubuntu:noble-updates"', text)
+        self.assertIn('Automatic-Reboot "false"', text)
+        self.assertIn('Automatic-Reboot-WithUsers "false"', text)
+        # Debian's security suite is renamed at each release ("stable-security"), so match its codename.
+        self.assertIn('Origins-Pattern { "origin=Debian,codename=trixie-security,label=Debian-Security"; };',
+                      guard.apt_text(['debian', '13']))
 
     def test_plan_cli_requires_explicit_service_allowlist(self):
         with patch('sys.stderr'), self.assertRaises(SystemExit):
@@ -165,7 +287,7 @@ class AccessProofTests(unittest.TestCase):
 
     def test_recent_public_key_event_bound_to_current_session(self):
         self.command.return_value = success(self.event())
-        proof = guard.prove_access(100)
+        proof = guard.prove_access(100, 'ssh.service')
         self.assertEqual((proof['uid'], proof['server_port'], proof['login_at']), (1000, 22, 150))
 
     def test_split_openssh_session_requires_its_own_journal_event(self):
@@ -174,7 +296,7 @@ class AccessProofTests(unittest.TestCase):
 
         self.session_comm = 'sshd-session'
         self.command.side_effect = journal
-        self.assertEqual(guard.prove_access(100)['login_at'], 150)
+        self.assertEqual(guard.prove_access(100, 'ssh.service')['login_at'], 150)
 
     def test_password_login_wrong_source_and_stale_log_cannot_prove_access(self):
         events = (self.event('Accepted password for alice from 198.51.100.8 port 54321 ssh2'),
@@ -183,34 +305,34 @@ class AccessProofTests(unittest.TestCase):
         for event in events:
             self.command.return_value = success(event)
             with self.subTest(event=event), self.assertRaises(guard.Refusal):
-                guard.prove_access(100)
+                guard.prove_access(100, 'ssh.service')
 
     def test_missing_journal_is_not_success(self):
         self.command.side_effect = guard.Refusal('journal unavailable')
         with self.assertRaises(guard.Refusal):
-            guard.prove_access(100)
+            guard.prove_access(100, 'ssh.service')
 
     def test_root_or_loopback_session_is_not_accepted(self):
         with patch.dict(os.environ, {'SUDO_UID': '0'}), self.assertRaises(guard.Refusal):
-            guard.prove_access(100)
+            guard.prove_access(100, 'ssh.service')
         with patch.dict(os.environ, {'SSH_CONNECTION': '127.0.0.1 54321 127.0.0.1 22'}), self.assertRaises(guard.Refusal):
-            guard.prove_access(100)
+            guard.prove_access(100, 'ssh.service')
 
     def test_invalid_server_endpoint_cannot_prove_access_even_with_matching_journal(self):
         self.command.return_value = success(self.event())
         for endpoint in ('::ffff:127.0.0.1 22', ':: 22', '192.0.2.8 0', '192.0.2.8 65536'):
             with self.subTest(endpoint=endpoint), patch.dict(
                     os.environ, {'SSH_CONNECTION': '198.51.100.8 54321 ' + endpoint}), self.assertRaises(guard.Refusal):
-                guard.prove_access(100)
+                guard.prove_access(100, 'ssh.service')
 
     def test_no_sshd_ancestry_is_refused_even_with_a_matching_log(self):
         self.command.return_value = success(self.event())
         with patch.object(guard.os, 'getppid', return_value=1), self.assertRaises(guard.Refusal):
-            guard.prove_access(100)
+            guard.prove_access(100, 'ssh.service')
 
     def test_unmanaged_sshd_cannot_prove_managed_service_access(self):
         with patch.object(guard, 'run', return_value=success('999\n')), self.assertRaises(guard.Refusal):
-            guard.prove_access(100)
+            guard.prove_access(100, 'ssh.service')
 
 
 class RunningDaemonTests(unittest.TestCase):
@@ -276,8 +398,8 @@ class TransactionTests(unittest.TestCase):
     def setUp(self):
         self.stack = contextlib.ExitStack()
         self.addCleanup(self.stack.close)
-        self.plan = {'digest': 'approved', 'allow': ['tcp:22'], 'ssh_port': 22, 'files': {}, 'ufw_active': True,
-                     'firewall': {}, 'apt_inputs': {}, 'listeners': ['tcp:22']}
+        self.plan = {'digest': 'approved', 'platform': UBUNTU, 'allow': ['tcp:22'], 'ssh_port': 22, 'files': {},
+                     'firewall_active': True, 'firewall': {}, 'update_inputs': {}, 'listeners': ['tcp:22']}
         self.state = {'version': 1, 'id': 'a' * 24, 'status': 'awaiting_access', 'created_at': 100,
                       'plan': self.plan, 'proof': {'verified_at': 190, 'uid': 1000},
                       'deadline': 500, 'changed_at': 180, 'applied_files': {}, 'applied_firewall': {}}
@@ -420,7 +542,7 @@ class TransactionTests(unittest.TestCase):
 
     def test_runtime_drift_aborts_without_overwriting_external_changes(self):
         for key, changed in (('firewall', {'ip6tables-save': ['changed']}),
-                             ('apt_inputs', {'changed': True}), ('listeners', ['tcp:22', 'tcp:443'])):
+                             ('update_inputs', {'changed': True}), ('listeners', ['tcp:22', 'tcp:443'])):
             self.state['status'] = 'awaiting_access'
             with self.subTest(key=key), patch.dict(self.plan, {key: changed}), self.assertRaisesRegex(
                     guard.Refusal, 'changed while arming'):
@@ -438,7 +560,7 @@ class TransactionTests(unittest.TestCase):
         self.restore.assert_not_called()
 
     def test_deadline_during_final_checks_restores_instead_of_reporting_applied(self):
-        self.firewall.side_effect = lambda allow: setattr(guard.time.time, 'return_value', 500)
+        self.firewall.side_effect = lambda plan: setattr(guard.time.time, 'return_value', 500)
         with self.assertRaisesRegex(guard.Refusal, 'deadline elapsed'):
             guard.apply_plan(['tcp:22'], 'approved', 5)
         self.restore.assert_called_once()
@@ -493,19 +615,22 @@ class StorageTests(unittest.TestCase):
         self.original = self.ssh_dir / '50-original.conf'
         self.original.write_text('PasswordAuthentication yes\n')
         self.apt = self.root / 'apt-drop'
-        self.targets = (self.ssh, self.ssh_dir, self.apt)
         for name, value in (('STATE', self.state_dir), ('UNITS', self.units), ('SSH_MAIN', self.ssh),
                             ('SSH_DIR', self.ssh_dir), ('SSH_DROP', self.drop), ('APT_DROP', self.apt),
-                            ('TARGETS', self.targets)):
+                            ('UFW_DIR', self.root / 'ufw'), ('UFW_DEFAULT', self.root / 'ufw-default')):
             self.stack.enter_context(patch.object(guard, name, value))
         # Ownership checks are covered independently; sandbox files belong to the test user.
         self.stack.enter_context(patch.object(guard, 'trusted', side_effect=lambda path, directory=False: Path(path).exists()))
         self.stack.enter_context(patch.object(guard, 'run', return_value=success('Status: active\n')))
         self.stack.enter_context(patch.object(guard, 'firewall_snapshot', return_value={}))
         self.state = {'id': 'b' * 24, 'version': 1, 'status': 'applied', 'deadline': 2_000_000_000,
-                      'plan': {'files': guard.snapshot(), 'ufw_active': True, 'firewall': {}}}
+                      'plan': {'platform': UBUNTU, 'files': self.snapshot(), 'firewall_active': True, 'firewall': {}}}
         self.state['plan']['digest'] = guard.digest(self.state['plan'])
         guard.backup(self.state['plan'], self.state['id'])
+
+    @staticmethod
+    def snapshot():
+        return guard.snapshot(guard.targets(UBUNTU))
 
     def test_backup_refuses_changed_bytes_and_new_files(self):
         self.original.write_text('drift\n')
@@ -563,13 +688,13 @@ class StorageTests(unittest.TestCase):
     def test_restore_recovers_original_and_removes_new_dropins(self):
         self.original.write_text('changed\n')
         self.drop.write_text(guard.SSH_TEXT)
-        self.apt.write_text(guard.APT_TEXT)
+        self.apt.write_text(guard.apt_text(UBUNTU))
         with patch.object(guard.os, 'chown'):
             guard.restore_configuration(self.state)
         self.assertEqual(self.original.read_text(), 'PasswordAuthentication yes\n')
         self.assertFalse(self.drop.exists())
         self.assertFalse(self.apt.exists())
-        self.assertEqual(guard.snapshot(), self.state['plan']['files'])
+        self.assertEqual(self.snapshot(), self.state['plan']['files'])
 
     def test_durable_state_is_atomic_and_private(self):
         guard.save_state(self.state)
@@ -637,6 +762,37 @@ class StorageTests(unittest.TestCase):
                 guard.change_configuration(self.state)
             self.assertIn('Ciphers aes256-gcm@openssh.com', self.drop.read_text().splitlines())
             self.assertFalse(any(call.args[0] in ('ufw', 'systemctl') for call in run.call_args_list))
+
+    def test_oracle_apply_adds_only_missing_ports_and_reloads_sshd(self):
+        automatic = self.root / 'automatic.conf'
+        automatic.write_text('[commands]\napply_updates = no\n[emitters]\nemit_via = motd\n')
+        self.state['plan'].update({'platform': ORACLE, 'allow': ['tcp:22', 'tcp:443'],
+                                   'files': {str(automatic): {'kind': 'file', 'mode': 0o644}},
+                                   'firewall': {'zone': 'public', 'open': ['tcp:22']}})
+        effective = guard.SSH_TEXT.lower()
+        with patch.object(guard, 'DNF_AUTOMATIC', automatic), patch.object(guard, 'validate_running'), \
+                patch.object(guard, 'run', return_value=success(effective)) as run:
+            guard.change_configuration(self.state)
+        changes = [call.args for call in run.call_args_list if call.args[0] != 'sshd']
+        self.assertEqual(changes, [('firewall-cmd', '--permanent', '--zone=public', '--add-port=443/tcp'),
+                                   ('firewall-cmd', '--reload'), ('systemctl', 'reload', 'sshd.service'),
+                                   ('systemctl', 'is-active', '--quiet', 'sshd.service')])
+        self.assertIn('upgrade_type = security', automatic.read_text())
+        self.assertIn('emit_via = motd', automatic.read_text())
+        self.assertEqual(stat.S_IMODE(automatic.stat().st_mode), 0o644)
+
+    def test_only_a_dropin_may_include_the_system_crypto_policy(self):
+        auth = 'Port 22\nPubkeyAuthentication yes\nAuthenticationMethods any\nKexAlgorithms mlkem768x25519-sha256\n'
+        self.original.write_text(guard.CRYPTO_INCLUDE + '\n')
+        with patch.object(guard, 'run', return_value=success(auth)):
+            guard.ssh_configuration()
+        self.original.write_text('Include /etc/crypto-policies/back-ends/other.config\n')
+        with self.assertRaisesRegex(guard.Refusal, 'unsupported'):
+            guard.ssh_configuration()
+        self.original.write_text('')
+        self.ssh.write_text('Include /etc/ssh/sshd_config.d/*.conf\n' + guard.CRYPTO_INCLUDE + '\n')
+        with self.assertRaisesRegex(guard.Refusal, 'unsupported'):
+            guard.ssh_configuration()
 
     def test_expired_apply_stops_before_more_firewall_changes(self):
         self.state['plan']['allow'] = ['tcp:22', 'tcp:443']

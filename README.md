@@ -1,6 +1,6 @@
 # VPSGuard
 
-VPSGuard runs **on the Linux server you want to check**. Start with a read-only audit. You can also check installed packages against vendor security advisories or, on Ubuntu 24.04 LTS only, approve changes to SSH, the firewall and automatic updates.
+VPSGuard runs **on the Linux server you want to check**. Start with a read-only audit. You can also check installed packages against vendor security advisories or, on Ubuntu, Debian and Oracle Linux, approve changes to SSH, the firewall and automatic updates.
 
 ## Quick start
 
@@ -42,7 +42,7 @@ sudo less /var/lib/vpsguard-scan-001/summary.json
 
 The scan downloads vendor definitions and writes reports without installing fixes. Exit code `2` means findings were detected; `1` means the scan was incomplete or failed.
 
-## Optional: harden Ubuntu 24.04 LTS
+## Optional: harden Ubuntu, Debian or Oracle Linux
 
 Check the [hardening requirements](#supported-hardening-configuration) first. Keep a backup and provider-console access in case you lose SSH access.
 
@@ -77,7 +77,7 @@ Do not edit server configuration while a transaction is pending. Backups and the
 
 Before applying, VPSGuard checks the backups and recovery runner. Once the timer is armed, it rechecks the approved files, APT inputs, live firewall, listeners and SSH proof age. If they changed or the proof expired, start over with a new plan. If the deadline expires during apply, VPSGuard attempts recovery instead of reporting success. Failed recovery keeps its retry service.
 
-Both IPv4 and IPv6 UFW user input rules must match the approved services. Confirmation also checks for changes to the live rules since apply. These checks do not make concurrent administrator changes safe. Finish existing transactions with their archived recovery runner before upgrading; older plans without runtime firewall baselines are refused by the updated CLI.
+Both IPv4 and IPv6 UFW user input rules, or the ports firewalld's default zone opens, must match the approved services. Confirmation also checks for changes to the live rules since apply. These checks do not make concurrent administrator changes safe. Finish existing transactions with their archived recovery runner before upgrading; older plans without runtime firewall baselines or a recorded platform are refused by the updated CLI.
 
 ## Supported audit and scan targets
 
@@ -117,14 +117,21 @@ Empty listener output, incomplete SSH authentication settings and ambiguous acco
 
 Applying changes deliberately refuses configurations it cannot safely handle:
 
-- Ubuntu 24.04 with running systemd, Python 3.12+, and installed OpenSSH server, UFW, unattended-upgrades, nftables and iptables tools.
-- SSH must already offer `mlkem768x25519-sha256` ([OpenSSH 9.9+](https://www.openssh.org/pq.html) or a compatible backport), with GSSAPI key exchange disabled. The running daemon is asked too, so configuration edits that were never reloaded are refused. Ubuntu 24.04 alone does not guarantee support. If the algorithm is unavailable, `plan` and `apply` stop before making changes.
-- `ssh.service` and the APT daily timers must already be active and enabled. SSH socket activation is not supported; a default Ubuntu installation may need manual migration with console access before hardening.
-- Complex SSH Match/custom Include configurations, active Docker/containerd, custom firewall tables/chains, and incompatible existing UFW rules need manual review.
+| Distribution | Releases | Firewall | Automatic security updates | SSH unit |
+| --- | --- | --- | --- | --- |
+| Ubuntu | 24.04, 26.04 | UFW | unattended-upgrades from `noble-security` / `resolute-security` | `ssh.service` |
+| Debian | 12, 13 | UFW | unattended-upgrades from `bookworm-security` / `trixie-security` (label `Debian-Security`) | `ssh.service` |
+| Oracle Linux | 9, 10 | firewalld | dnf-automatic with `upgrade_type = security` | `sshd.service` |
+
+- Running systemd and installed OpenSSH server and nftables tools. Ubuntu and Debian also need UFW, unattended-upgrades and the nftables-backed iptables tools; Oracle Linux needs firewalld and dnf-automatic. Hardening runs on the system `python3` (Oracle Linux 9's 3.9 included), because the rollback timer uses `/usr/bin/python3`.
+- SSH must already offer `mlkem768x25519-sha256` ([OpenSSH 9.9+](https://www.openssh.org/pq.html) or a compatible backport), with GSSAPI key exchange disabled. The running daemon is asked too, so configuration edits that were never reloaded are refused. A supported release alone does not guarantee support: Ubuntu 24.04, Debian 12 and Oracle Linux 9 ship older OpenSSH, and an Oracle Linux crypto policy can leave ML-KEM out. If the algorithm is unavailable, `plan` and `apply` stop before making changes.
+- The SSH unit and the update timers (`apt-daily.timer` and `apt-daily-upgrade.timer`, or `dnf-automatic.timer`) must already be active and enabled. SSH socket activation is not supported; a default Ubuntu installation may need manual migration with console access before hardening. On Oracle Linux, `firewalld.service` must also be active and enabled.
+- Complex SSH Match/custom Include configurations, active Docker/containerd, custom firewall tables/chains, and incompatible existing firewall rules need manual review. Oracle Linux's own `Include` of its crypto-policy file is allowed; VPSGuard's `00-vpsguard.conf` takes precedence over it.
 - UFW must have IPv6 enabled and initialized IPv4/IPv6 rule files. Existing rules are not reset; standard UFW before/after exceptions remain.
+- firewalld's default zone must already reject or drop unlisted traffic, match its permanent configuration, and be the only active zone. Rich rules, forwarding, masquerading, port ranges and custom policies need manual review. Every port the zone already opens, including services such as `cockpit` (`tcp:9090`) and `dhcpv6-client` (`udp:546`), must be in `--allow` or removed first. Only the stock `allow-host-ipv6` policy may stay active.
 - SSH access proof requires matching journal records for the fresh connection and successful non-root sudo access. Missing evidence blocks changes.
 
-No packages are installed automatically. Security-update policy targets Ubuntu's `noble-security` origin and disables automatic reboot; third-party repositories are not covered.
+No packages are installed automatically. Automatic updates take security fixes from the distribution only and never reboot; third-party repositories are not covered. On Oracle Linux, VPSGuard rewrites `/etc/dnf/automatic.conf` with its other settings kept but its comments dropped; rollback restores the original file.
 
 ## Vulnerability scanning
 
@@ -175,11 +182,11 @@ Live validation on 2026-11-16 completed the Ubuntu 24.04 scan and Fedora 43/Amaz
 
 ## Development
 
-No third-party Python dependencies. The CLI requires Python 3.10+; hardening targets Ubuntu 24.04 with Python 3.12+, and the container integration checks require Python 3.12+. Older-release Python/OpenSCAP combinations still need native validation; the support matrix describes configured profiles, not a tested-version certification.
+No third-party Python dependencies. The CLI requires Python 3.10+ for audit and scan; hardening also runs on Python 3.9 for Oracle Linux 9, and the container integration checks require Python 3.12+. Older-release Python/OpenSCAP combinations still need native validation; the support matrix describes configured profiles, not a tested-version certification.
 
 ```sh
 python3 -m unittest discover -v
 python3 vpsguard.py --help
 ```
 
-Real SSH, firewall, systemd rollback, and automatic-update integration must be validated on a disposable Ubuntu VM before production deployment. Local unit tests alone do not establish lockout safety.
+Real SSH, firewall, systemd rollback, and automatic-update integration must be validated on a disposable VM of each supported distribution before production deployment. Local unit tests alone do not establish lockout safety.
